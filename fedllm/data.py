@@ -22,11 +22,17 @@ class TaskData:
     benchmark: dict | None = None
 
 
-def read_client_records(data_dir, rank, nodes):
+def read_client_records(data_dir, rank, nodes, eval_split="test"):
     root = Path(data_dir)
     benchmark = json.loads((root / "public/benchmark.json").read_text(encoding="utf-8"))
-    if benchmark["dataset_revision"] != DATASET_REVISION or benchmark["nodes"] != nodes:
+    if benchmark["dataset_revision"] != DATASET_REVISION or (
+        nodes is not None and benchmark["nodes"] != nodes
+    ):
         raise ValueError("Prepared Banking77 revision or node count does not match this run")
+    if not 0 <= rank < benchmark["nodes"]:
+        raise ValueError(f"Client {rank} is outside the prepared shard set")
+    if eval_split not in {"test", "validation"}:
+        raise ValueError(f"Unknown public evaluation split {eval_split}")
 
     def read_jsonl(path):
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -35,14 +41,14 @@ def read_client_records(data_dir, rank, nodes):
         return rows
 
     train = read_jsonl(root / f"node-{rank}/train.jsonl")
-    test = read_jsonl(root / "public/test.jsonl")
-    return train, test, benchmark
+    evaluation = read_jsonl(root / "public" / f"{eval_split}.jsonl")
+    return train, evaluation, benchmark
 
 
-def load_banking77(data_dir, rank, nodes, max_length):
+def load_banking77(data_dir, rank, nodes, max_length, eval_split="test"):
     from transformers import AutoTokenizer
 
-    train, test, benchmark = read_client_records(data_dir, rank, nodes)
+    train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     tokenizer.padding_side = "right"
 
@@ -62,7 +68,7 @@ def load_banking77(data_dir, rank, nodes, max_length):
 
     return TaskData(
         encode(train),
-        encode(test),
+        encode(evaluation),
         benchmark["label_names"],
         tokenizer.pad_token_id,
         benchmark,

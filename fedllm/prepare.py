@@ -3,6 +3,8 @@
 import argparse
 import json
 import math
+import random
+from collections import defaultdict
 from pathlib import Path
 from unicodedata import normalize
 
@@ -34,32 +36,69 @@ def clean_training_split(train, test):
     return train.select(keep), overlap, duplicates
 
 
+def select_validation(train, per_label, seed):
+    by_label = defaultdict(list)
+    for index, row in enumerate(train):
+        by_label[row["label"]].append((text_key(row["text"]), index))
+
+    sampler = random.Random(seed)
+    selected = []
+    for label, records in sorted(by_label.items()):
+        if per_label >= len(records):
+            raise ValueError(f"Validation must leave training examples for label {label}")
+        selected.extend(sampler.sample(sorted(records), per_label))
+    keys = {key for key, _ in selected}
+    return train.select([index for _, index in selected]), keys
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--nodes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--validation-per-label", type=int, default=0)
     args = parser.parse_args()
     if args.nodes < 1 or not 0 <= args.seed < 2**32:
         parser.error("--nodes must be positive and --seed must be a 32-bit unsigned integer")
     if not math.isfinite(args.alpha) or args.alpha <= 0:
         parser.error("--alpha must be finite and positive")
+    if args.validation_per_label < 0:
+        parser.error("--validation-per-label must be nonnegative")
 
     dataset = load_dataset(DATASET_ID, revision=DATASET_REVISION)
     test = dataset["test"]
     train, overlap, duplicates = clean_training_split(dataset["train"], test)
-    if args.nodes > 1:
+    if args.nodes == 1:
+        shards = [train]
+    else:
         partitioner = DirichletPartitioner(
             num_partitions=args.nodes, partition_by="label",
             alpha=args.alpha, min_partition_size=64, seed=args.seed,
         )
         partitioner.dataset = train
+        shards = [partitioner.load_partition(rank) for rank in range(args.nodes)]
+
+    validation = None
+    if args.validation_per_label:
+        validation, keys = select_validation(train, args.validation_per_label, args.seed)
+        shards = [
+            shard.select([
+                index for index, value in enumerate(shard["text"]) if text_key(value) not in keys
+            ])
+            for shard in shards
+        ]
+        if any(len(shard) < 64 for shard in shards):
+            raise ValueError("Validation selection must leave at least 64 examples per shard")
+
     args.output.mkdir(parents=True, exist_ok=False)
     public = args.output / "public"
     public.mkdir()
     test.to_json(public / "test.jsonl", orient="records", lines=True)
+    if validation is not None:
+        validation.to_json(public / "validation.jsonl", orient="records", lines=True)
 
+    shard_sizes = [len(shard) for shard in shards]
     metadata = {
         "dataset": DATASET_ID,
         "dataset_revision": DATASET_REVISION,
@@ -68,21 +107,21 @@ def main():
         "alpha": args.alpha,
         "removed_train_test_overlaps": overlap,
         "removed_train_duplicates": duplicates,
-        "train_records": len(train),
+        "train_records": sum(shard_sizes),
         "test_records": len(test),
+        "validation_per_label": args.validation_per_label,
+        "validation_records": len(validation) if validation is not None else 0,
         "label_names": train.features["label"].names,
+        "shard_sizes": shard_sizes,
     }
-    shard_sizes = []
-    for rank in range(args.nodes):
+    for rank, shard in enumerate(shards):
         node = args.output / f"node-{rank}"
         node.mkdir()
-        shard = train if args.nodes == 1 else partitioner.load_partition(rank)
         shard.to_json(node / "train.jsonl", orient="records", lines=True)
-        shard_sizes.append(len(shard))
     (public / "benchmark.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
-    print(json.dumps({**metadata, "label_names": len(metadata["label_names"]), "shard_sizes": shard_sizes}))
+    print(json.dumps({**metadata, "label_names": len(metadata["label_names"])}))
 
 
 if __name__ == "__main__":

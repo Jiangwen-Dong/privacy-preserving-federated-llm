@@ -1,6 +1,8 @@
 import json
 import math
 import random
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,11 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from datasets import Dataset
 from torch.utils.data import TensorDataset
 
 from fedllm.data import DATASET_REVISION, read_client_records
 from fedllm.model import train_round
+from fedllm.prepare import clean_training_split, select_validation, text_key
 from fedllm.privacy import PrivacyLedger
+from fedllm.utility_study import idle_cards
 from fedllm.verify import verify_run
 
 
@@ -49,6 +54,26 @@ class PrivacyTests(unittest.TestCase):
         # Raw gradients are -5 and -2.5. Clip each to -1, add 1.5 and divide by 2.
         torch.testing.assert_close(parameter.grad, torch.tensor([-0.25]))
         self.assertEqual(ledger.steps, 1)
+
+    def test_clipping_only_averages_record_gradients_without_noise(self):
+        parameter = torch.nn.Parameter(torch.zeros(1))
+        inputs = torch.tensor([[10.0], [5.0]])
+        train = TensorDataset(inputs, torch.ones_like(inputs), torch.zeros(2, dtype=torch.long))
+
+        def logits(_model, ids, _mask, _device):
+            return torch.cat((ids * parameter, torch.zeros_like(ids)), dim=1)
+
+        with (
+            patch("fedllm.model.logits", side_effect=logits),
+            patch("fedllm.model.torch.randn", side_effect=AssertionError("noise in clipping-only arm")),
+            patch.object(torch.optim.AdamW, "step"),
+        ):
+            train_round(
+                torch.nn.Identity(), [parameter], train,
+                SimpleNamespace(lr=0.01, local_steps=1, batch_size=2, clip=1.0),
+                torch.device("cpu"), random.Random(42), None, None, clip_only=True,
+            )
+        torch.testing.assert_close(parameter.grad, torch.tensor([-1.0]))
 
     def test_verifier_uses_maximum_and_rejects_inconsistent_ledger(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -94,6 +119,73 @@ class PrivacyTests(unittest.TestCase):
             train, test, _ = read_client_records(root, rank=1, nodes=2)
             self.assertEqual(train, [{"text": "local record", "label": 0}])
             self.assertEqual(test, [{"text": "public test", "label": 1}])
+
+    def test_one_process_can_select_shard_and_open_validation_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            public = root / "public"
+            public.mkdir()
+            client = root / "node-2"
+            client.mkdir()
+            (public / "benchmark.json").write_text(
+                json.dumps({"dataset_revision": DATASET_REVISION, "nodes": 3}), encoding="utf-8"
+            )
+            (public / "validation.jsonl").write_text('{"text":"validation","label":1}\n')
+            (client / "train.jsonl").write_text('{"text":"local record","label":0}\n')
+            train, validation, _ = read_client_records(root, rank=2, nodes=None, eval_split="validation")
+            self.assertEqual(train, [{"text": "local record", "label": 0}])
+            self.assertEqual(validation, [{"text": "validation", "label": 1}])
+            with self.assertRaisesRegex(ValueError, "node count"):
+                read_client_records(root, rank=2, nodes=1, eval_split="validation")
+
+    def test_validation_selection_is_stratified_and_disjoint_from_test(self):
+        train = Dataset.from_dict({
+            "text": ["a", "b", "B  ", "c", "d", "e", " F ", "g"],
+            "label": [0, 0, 0, 0, 1, 1, 1, 1],
+        })
+        test = Dataset.from_dict({"text": ["C", "f"], "label": [0, 1]})
+        cleaned, overlap, duplicates = clean_training_split(train, test)
+        self.assertEqual((overlap, duplicates), (2, 1))
+        validation, keys = select_validation(cleaned, 1, 42)
+        _, reversed_keys = select_validation(cleaned.select(range(len(cleaned) - 1, -1, -1)), 1, 42)
+        self.assertEqual(validation["label"], [0, 1])
+        self.assertEqual(keys, reversed_keys)
+        self.assertTrue(keys.isdisjoint(map(text_key, test["text"])))
+
+    def test_verifier_rejects_clipping_only_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node = root / "node-0"
+            node.mkdir()
+            (node / "metrics.json").write_text(json.dumps({
+                "config": {"node": 0, "no_dp": True, "clip_only": True},
+                "summary": {},
+            }))
+            with self.assertRaisesRegex(ValueError, "DP disabled"):
+                verify_run(root)
+
+    def test_budget_cap_aborts_before_creating_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "run"
+            result = subprocess.run(
+                [sys.executable, "-m", "fedllm", "--task", "synthetic", "--mode", "local",
+                 "--device", "cpu", "--rounds", "2", "--local-steps", "2", "--batch-size",
+                 "4", "--max-epsilon", "0.1", "--run-dir", str(output)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exceeds --max-epsilon", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_idle_selection_excludes_card_three_and_active_processes(self):
+        inventory = (
+            "1, GPU-1, NVIDIA GeForce RTX 3090, 1, 0\n"
+            "2, GPU-2, NVIDIA GeForce RTX 3090, 1, 0\n"
+            "3, GPU-3, NVIDIA GeForce RTX 3090, 1, 0\n"
+            "5, GPU-5, NVIDIA GeForce RTX 3090, 128, 0\n"
+        )
+        with patch("fedllm.utility_study.subprocess.check_output", side_effect=[inventory, "GPU-2\n"]):
+            self.assertEqual(idle_cards(), {1: "GPU-1"})
 
 
 if __name__ == "__main__":

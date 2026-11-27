@@ -21,7 +21,7 @@ def verify_run(root):
         node = config["node"]
         if node in budgets or path.parent.name != f"node-{node}":
             raise ValueError(f"{path}: inconsistent node identity")
-        if config["no_dp"]:
+        if config["no_dp"] or config.get("clip_only", False):
             raise ValueError(f"{path}: this run has DP disabled")
         keys = ("world_size", "task", "mode", "seed", "rounds", "local_steps",
                 "batch_size", "clip", "noise_multiplier", "delta", "max_epsilon")

@@ -2,6 +2,8 @@
 
 This prototype implements the first milestone in [the proposal](proposal.md). Three processes emulate institutions, each reading its own label-skewed training partition and the shared public holdout. The same training loop runs independent fine-tuning, server-based FedAvg, and peer-to-peer ring averaging.
 
+The [DP utility study plan](docs/dp-utility-plan.md) records the validation split, screening recipes, and criteria for the next three-client comparison.
+
 ## Benchmark choices
 
 | Component | Choice |

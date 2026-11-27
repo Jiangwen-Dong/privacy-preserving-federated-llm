@@ -51,6 +51,7 @@ def parse_args():
     parser.add_argument("--batch-size", type=positive_int, default=32)
     parser.add_argument("--eval-batch-size", type=positive_int, default=64)
     parser.add_argument("--eval-limit", type=positive_int)
+    parser.add_argument("--eval-split", choices=["validation", "test"], default="test")
     parser.add_argument("--max-length", type=positive_int, default=64)
     parser.add_argument("--lr", type=positive_float, default=5e-4)
     parser.add_argument("--clip", type=positive_float, default=1.0)
@@ -62,10 +63,15 @@ def parse_args():
     )
     parser.add_argument("--delta", type=positive_float, default=1e-5)
     parser.add_argument("--max-epsilon", type=positive_float, help="Abort before training if any rank exceeds this budget.")
-    parser.add_argument("--no-dp", action="store_true")
+    privacy_mode = parser.add_mutually_exclusive_group()
+    privacy_mode.add_argument("--no-dp", action="store_true")
+    privacy_mode.add_argument("--clip-only", action="store_true",
+                              help="Public-data diagnostic with clipping and zero noise.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-dir")
     parser.add_argument("--data-dir", help="Prepared Banking77 client shards and public holdout.")
+    parser.add_argument("--client-id", type=int,
+                        help="Select a prepared Banking77 shard for single-process local training.")
     args = parser.parse_args()
     if args.delta >= 1:
         parser.error("--delta must be less than one")
@@ -73,6 +79,11 @@ def parse_args():
         parser.error("--seed must be between 0 and 2³² − 1")
     if args.task == "banking77" and not args.data_dir:
         parser.error("Banking77 requires --data-dir from python -m fedllm.prepare")
+    if args.task != "banking77" and (args.client_id is not None or args.eval_split != "test"):
+        parser.error("--client-id and --eval-split validation require Banking77")
+    if args.client_id is not None and args.client_id < 0:
+        parser.error("--client-id must be nonnegative")
+    args.no_dp = args.no_dp or args.clip_only
     if args.no_dp and args.max_epsilon is not None:
         parser.error("--max-epsilon requires DP")
     return args
@@ -105,8 +116,10 @@ def check_federation(args, data, model, nodes):
 
 def run(args, rank, nodes, device):
     torch.manual_seed(args.seed)
+    shard = rank if args.client_id is None else args.client_id
     if args.task == "banking77":
-        data = load_banking77(args.data_dir, rank, nodes, args.max_length)
+        expected_nodes = nodes if args.client_id is None else None
+        data = load_banking77(args.data_dir, shard, expected_nodes, args.max_length, args.eval_split)
     else:
         data = synthetic_data(rank, args.seed, args.max_length)
     if args.batch_size > len(data.train):
@@ -141,6 +154,7 @@ def run(args, rank, nodes, device):
         **vars(args),
         "world_size": nodes,
         "node": rank,
+        "shard_id": shard,
         "train_examples": len(data.train),
         "trainable_parameters": sum(param.numel() for param in parameters),
         "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
@@ -167,7 +181,10 @@ def run(args, rank, nodes, device):
         step_start = perf_counter()
         if args.mode != "local":
             start_vector = parameters_to_vector(parameters).detach()
-        train_round(model, parameters, data.train, args, device, sampler, noise_rng, privacy)
+        train_round(
+            model, parameters, data.train, args, device, sampler, noise_rng, privacy,
+            clip_only=args.clip_only,
+        )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         trained = perf_counter()
@@ -231,6 +248,8 @@ def main():
     args = parse_args()
     rank = int(os.environ.get("RANK", "0"))
     nodes = int(os.environ.get("WORLD_SIZE", "1"))
+    if (args.client_id is not None or args.clip_only) and (nodes != 1 or args.mode != "local"):
+        raise SystemExit("--client-id and --clip-only require single-process local training.")
     if args.device == "cuda":
         if not torch.cuda.is_available():
             raise SystemExit("CUDA is unavailable. Install a CUDA build of PyTorch or use --device cpu.")

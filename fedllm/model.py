@@ -60,17 +60,18 @@ def logits(model, ids, mask, device):
         return model(input_ids=ids.to(device), attention_mask=mask.to(device)).logits.float()
 
 
-def train_round(model, params, train, args, device, sampler, noise_rng, privacy):
+def train_round(model, params, train, args, device, sampler, noise_rng, privacy, *, clip_only=False):
     model.train()
     optimizer = torch.optim.AdamW(params, lr=args.lr)
 
     for _ in range(args.local_steps):
         indices = sampler.sample(range(len(train)), args.batch_size)
-        if privacy is None:
+        if privacy is None and not clip_only:
             optimizer.zero_grad(set_to_none=True)
             ids, mask, labels = train[indices]
             F.cross_entropy(logits(model, ids, mask, device), labels.to(device)).backward()
         else:
+            clip = args.clip if privacy is None else privacy.clip
             sums = [torch.zeros_like(param) for param in params]
             for index in indices:
                 optimizer.zero_grad(set_to_none=True)
@@ -78,16 +79,18 @@ def train_round(model, params, train, args, device, sampler, noise_rng, privacy)
                 F.cross_entropy(logits(model, ids, mask, device), label.to(device)).backward()
                 for param in params:
                     param.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
-                torch.nn.utils.clip_grad_norm_(params, privacy.clip)
+                torch.nn.utils.clip_grad_norm_(params, clip)
                 for total, param in zip(sums, params, strict=True):
                     total.add_(param.grad)
 
-            # Under replace-one adjacency the clipped sum has sensitivity 2C.
             for total, param in zip(sums, params, strict=True):
-                noise = torch.randn(
-                    total.shape, generator=noise_rng, device=device, dtype=total.dtype
-                )
-                param.grad = total.add_(noise, alpha=privacy.noise_stddev).div_(privacy.batch_size)
+                if privacy is not None:
+                    # Under replace-one adjacency the clipped sum has sensitivity 2C.
+                    noise = torch.randn(
+                        total.shape, generator=noise_rng, device=device, dtype=total.dtype
+                    )
+                    total.add_(noise, alpha=privacy.noise_stddev)
+                param.grad = total.div_(args.batch_size)
         optimizer.step()
         if privacy is not None:
             privacy.steps += 1
