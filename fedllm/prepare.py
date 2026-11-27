@@ -1,6 +1,7 @@
 """Prepare isolated training shards from the public Banking77 benchmark."""
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -45,7 +46,7 @@ def select_validation(train, per_label, seed):
     selected = []
     for label, records in sorted(by_label.items()):
         if per_label >= len(records):
-            raise ValueError(f"Validation must leave training examples for label {label}")
+            raise ValueError(f"Public subset must leave training examples for label {label}")
         selected.extend(sampler.sample(sorted(records), per_label))
     keys = {key for key, _ in selected}
     return train.select([index for _, index in selected]), keys
@@ -58,13 +59,16 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--alpha", type=float, default=0.5)
     parser.add_argument("--validation-per-label", type=int, default=0)
+    parser.add_argument("--calibration-per-label", type=int, default=0)
     args = parser.parse_args()
     if args.nodes < 1 or not 0 <= args.seed < 2**32:
         parser.error("--nodes must be positive and --seed must be a 32-bit unsigned integer")
     if not math.isfinite(args.alpha) or args.alpha <= 0:
         parser.error("--alpha must be finite and positive")
-    if args.validation_per_label < 0:
-        parser.error("--validation-per-label must be nonnegative")
+    if args.validation_per_label < 0 or args.calibration_per_label < 0:
+        parser.error("Public subset sizes must be nonnegative")
+    if args.calibration_per_label and not args.validation_per_label:
+        parser.error("Calibration requires a separate validation split")
 
     dataset = load_dataset(DATASET_ID, revision=DATASET_REVISION)
     test = dataset["test"]
@@ -80,8 +84,17 @@ def main():
         shards = [partitioner.load_partition(rank) for rank in range(args.nodes)]
 
     validation = None
+    calibration = None
     if args.validation_per_label:
         validation, keys = select_validation(train, args.validation_per_label, args.seed)
+        if args.calibration_per_label:
+            remaining = train.select([
+                index for index, value in enumerate(train["text"]) if text_key(value) not in keys
+            ])
+            calibration, calibration_keys = select_validation(
+                remaining, args.calibration_per_label, args.seed + 1
+            )
+            keys.update(calibration_keys)
         shards = [
             shard.select([
                 index for index, value in enumerate(shard["text"]) if text_key(value) not in keys
@@ -89,7 +102,7 @@ def main():
             for shard in shards
         ]
         if any(len(shard) < 64 for shard in shards):
-            raise ValueError("Validation selection must leave at least 64 examples per shard")
+            raise ValueError("Public subsets must leave at least 64 examples per shard")
 
     args.output.mkdir(parents=True, exist_ok=False)
     public = args.output / "public"
@@ -97,6 +110,9 @@ def main():
     test.to_json(public / "test.jsonl", orient="records", lines=True)
     if validation is not None:
         validation.to_json(public / "validation.jsonl", orient="records", lines=True)
+    if calibration is not None:
+        calibration_path = public / "calibration.jsonl"
+        calibration.to_json(calibration_path, orient="records", lines=True)
 
     shard_sizes = [len(shard) for shard in shards]
     metadata = {
@@ -114,6 +130,12 @@ def main():
         "label_names": train.features["label"].names,
         "shard_sizes": shard_sizes,
     }
+    if calibration is not None:
+        metadata.update(
+            calibration_per_label=args.calibration_per_label,
+            calibration_records=len(calibration),
+            calibration_sha256=hashlib.sha256(calibration_path.read_bytes()).hexdigest(),
+        )
     for rank, shard in enumerate(shards):
         node = args.output / f"node-{rank}"
         node.mkdir()

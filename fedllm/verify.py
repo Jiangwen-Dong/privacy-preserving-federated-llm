@@ -26,6 +26,8 @@ def verify_run(root):
         keys = ("world_size", "task", "mode", "seed", "rounds", "local_steps",
                 "batch_size", "clip", "noise_multiplier", "delta", "max_epsilon")
         common = {key: config[key] for key in keys}
+        common["public_head_sha256"] = config.get("public_head_sha256")
+        common["freeze_intent_head"] = config.get("freeze_intent_head", False)
         if shared_config is None:
             shared_config = common
         elif common != shared_config:

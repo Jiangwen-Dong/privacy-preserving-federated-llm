@@ -58,7 +58,7 @@ def choose_cards(count, *, up_to=False):
 
 def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12,
               lr=0.001, clip=1.0, sigma=1.0, cap=2, seed=42, split="validation",
-              control=None, devices=None):
+              control=None, devices=None, public_head=None, freeze_intent_head=False):
     if devices is None:
         devices = choose_cards(nodes)
     indices = [index for index, _ in devices]
@@ -75,6 +75,10 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
     ]
     if nodes == 1:
         command += ["--client-id", "2"]
+    if public_head is not None:
+        command += ["--public-head", str(public_head)]
+    if freeze_intent_head:
+        command += ["--freeze-intent-head"]
     if control is None:
         command += ["--noise-multiplier", str(sigma), "--max-epsilon", str(cap), "--delta", str(DELTA)]
     else:
@@ -111,6 +115,8 @@ def collect_trial(root, name, indices):
         "name": name, "gpus": indices, "mode": config["mode"], "control": control,
         "seed": config["seed"], "split": split, "batch_size": config["batch_size"],
         "steps_per_round": config["local_steps"], "lr": config["lr"], "clip": config["clip"],
+        "public_head_sha256": config.get("public_head_sha256"),
+        "freeze_intent_head": config.get("freeze_intent_head", False),
         "macro_f1": summaries[0]["mean_macro_f1"], "accuracy": summaries[0]["mean_accuracy"],
         "client_macro_f1": [summary["macro_f1"] for summary in summaries],
         "privacy": privacy, "seconds": summaries[0]["max_train_s"],

@@ -1,5 +1,6 @@
 """Load one client's prepared benchmark shard and the public holdout."""
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,33 +23,41 @@ class TaskData:
     benchmark: dict | None = None
 
 
+def read_benchmark(root):
+    benchmark = json.loads((root / "public/benchmark.json").read_text(encoding="utf-8"))
+    if benchmark["dataset_revision"] != DATASET_REVISION:
+        raise ValueError("Prepared Banking77 revision does not match this run")
+    return benchmark
+
+
+def read_records(path, expected_sha256=None):
+    payload = path.read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(payload).hexdigest() != expected_sha256:
+        raise ValueError(f"Public split checksum mismatch at {path}")
+    rows = [json.loads(line) for line in payload.decode("utf-8").splitlines()]
+    if not rows:
+        raise ValueError(f"Empty split at {path}")
+    return rows
+
+
 def read_client_records(data_dir, rank, nodes, eval_split="test"):
     root = Path(data_dir)
-    benchmark = json.loads((root / "public/benchmark.json").read_text(encoding="utf-8"))
-    if benchmark["dataset_revision"] != DATASET_REVISION or (
-        nodes is not None and benchmark["nodes"] != nodes
-    ):
-        raise ValueError("Prepared Banking77 revision or node count does not match this run")
+    benchmark = read_benchmark(root)
+    if nodes is not None and benchmark["nodes"] != nodes:
+        raise ValueError("Prepared Banking77 node count does not match this run")
     if not 0 <= rank < benchmark["nodes"]:
         raise ValueError(f"Client {rank} is outside the prepared shard set")
     if eval_split not in {"test", "validation"}:
         raise ValueError(f"Unknown public evaluation split {eval_split}")
 
-    def read_jsonl(path):
-        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-        if not rows:
-            raise ValueError(f"Empty split at {path}")
-        return rows
-
-    train = read_jsonl(root / f"node-{rank}/train.jsonl")
-    evaluation = read_jsonl(root / "public" / f"{eval_split}.jsonl")
+    train = read_records(root / f"node-{rank}/train.jsonl")
+    evaluation = read_records(root / "public" / f"{eval_split}.jsonl")
     return train, evaluation, benchmark
 
 
-def load_banking77(data_dir, rank, nodes, max_length, eval_split="test"):
+def encode_banking77(train, evaluation, benchmark, max_length):
     from transformers import AutoTokenizer
 
-    train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     tokenizer.padding_side = "right"
 
@@ -73,6 +82,21 @@ def load_banking77(data_dir, rank, nodes, max_length, eval_split="test"):
         tokenizer.pad_token_id,
         benchmark,
     )
+
+
+def load_banking77(data_dir, rank, nodes, max_length, eval_split="test"):
+    train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split)
+    return encode_banking77(train, evaluation, benchmark, max_length)
+
+
+def load_public_calibration(data_dir, max_length):
+    root = Path(data_dir)
+    benchmark = read_benchmark(root)
+    if not benchmark.get("calibration_records"):
+        raise ValueError("Prepare Banking77 with a disjoint public calibration split")
+    calibration = read_records(root / "public/calibration.jsonl", benchmark["calibration_sha256"])
+    validation = read_records(root / "public/validation.jsonl")
+    return encode_banking77(calibration, validation, benchmark, max_length)
 
 
 def synthetic_data(rank, seed, max_length):

@@ -66,6 +66,55 @@ All scores below use the 770-example public validation split. The diagnostic use
 
 Clipping at norm 1 retained the ordinary LoRA score in this diagnostic. The batch-32 recipe with learning rate 0.001 advanced to ring validation because it had the highest macro-F1 among the screening trials. Both ring runs missed the 0.25 gate. The study ended after eight validation trials, with the official test reserved for a recipe that clears the gate.
 
-## Public calibration follow-up
+## Public calibration experiment
 
-Reserve 10 more examples per intent from the public source as a calibration set, using the same normalized-text deduplication and excluding the existing validation and official-test examples. Remove the calibration examples from the simulated client shards. Train a common intent head on those 770 calibration examples with the Qwen backbone frozen. Evaluate the shared starting checkpoint on validation before private adaptation, then compare its score with local and ring DP adaptation under a matched, recomputed budget. Measure the gain over the starting checkpoint so public calibration and subsequent private learning each have an observable contribution.
+After constructing the validation split with seed 42, reserve 10 more examples per intent from the remaining public source with seed 43. Remove these 770 calibration examples from the simulated client shards. The validation and test files match the earlier study byte for byte. The resulting shard sizes are 2,921 / 3,044 / 2,487.
+
+Train a common intent head for 15 epochs with batch size 32 and learning rate 0.003. Keep the Qwen backbone and LoRA adapters frozen. The calibration program opens only the public calibration and validation files. Training ranks check the saved head's checksum, model revision, calibration split, and label order before using it.
+
+Compare the calibrated starting score with a public ring control, local DP, and ring DP. Each client uses four rounds of three steps, batch size 128, learning rate 0.0002, clip norm 1, and initialization seed 42. For DP, use noise multiplier 1.25, giving maximum ε = 1.877 at δ = 10⁻⁵. If the ring improves macro-F1 by less than 0.01 over calibration alone, repeat both DP modes with the public head fixed and train only the LoRA adapters. Evaluate each arm on the 770 public validation examples.
+
+Repeat the matched DP modes with initialization seeds 43 and 44 when the initial ring run reaches the 0.01 improvement target. Use the same public head, fresh DP sampling and noise, and the same client schedules. Evaluate the locked checkpoints on the official test split only if all three ring validation gains are positive and their mean gain over calibration is at least 0.01 macro-F1.
+
+```bash
+python -m fedllm.prepare --nodes 3 --seed 42 --alpha 0.5 \
+  --validation-per-label 10 --calibration-per-label 10 \
+  --output runs/banking77-calibration
+python -m fedllm.public_head --data-dir runs/banking77-calibration \
+  --output runs/calibrated-head
+
+adapt=(--data-dir runs/banking77-calibration --public-head runs/calibrated-head \
+       --rounds 4 --local-steps 3 --batch-size 128 --eval-batch-size 32 \
+       --lr 0.0002 --clip 1 --seed 42 --eval-split validation)
+torchrun --standalone --nproc-per-node=3 -m fedllm "${adapt[@]}" \
+  --mode ring --no-dp --run-dir runs/warm-ring-public
+for mode in local ring; do
+  torchrun --standalone --nproc-per-node=3 -m fedllm "${adapt[@]}" \
+    --mode "$mode" --noise-multiplier 1.25 --delta 0.00001 --max-epsilon 2 \
+    --run-dir "runs/warm-${mode}-dp"
+  python -m fedllm.verify "runs/warm-${mode}-dp"
+done
+```
+
+Assign one idle GPU by UUID for calibration and three for each adaptation run. On the shared RTX 3090 server, exclude physical card 3. Use `--freeze-intent-head` and separate run directories for the adapter-only comparison.
+
+### Results
+
+Public calibration raised validation macro-F1 from 0.0008 to 0.5311. The first DP ring run cleared the 0.01 improvement gate with the calibrated head trainable. The three ring gains on validation were 0.0131, 0.0167, and 0.0149. After those runs cleared the gate, scoring on the official 3,080 examples used the saved checkpoints with exact PEFT tensor reload checks. The reported ring score uses one peer's checkpoint after checking peer agreement. The local score averages the three independently trained clients.
+
+| Setup | Validation macro-F1 | Official test macro-F1 | Verified ε per run at δ = 10⁻⁵ |
+| --- | ---: | ---: | ---: |
+| Public calibration alone | 0.5311 | 0.5562 | — |
+| Public ring adaptation, seed 42 | 0.6622 | 0.6574 | — |
+| Local DP adaptation, mean of three seeds | 0.5452 | 0.5640 | 1.877 |
+| Ring DP adaptation, mean of three seeds | 0.5460 | 0.5621 | 1.877 |
+
+| Initialization seed | Local DP test macro-F1 | Ring DP test macro-F1 |
+| ---: | ---: | ---: |
+| 42 | 0.5640 | 0.5641 |
+| 43 | 0.5645 | 0.5616 |
+| 44 | 0.5634 | 0.5607 |
+
+All six DP runs improved on the calibrated head in the official test. The mean gains were 0.0077 for local DP and 0.0059 for ring DP. Local DP led ring DP by 0.0019 on mean test macro-F1 at the same budget, leaving a benefit from federation unproven in this setting. The public ring control gained 0.1012, indicating a substantial remaining utility gap for this DP recipe.
+
+The six DP ledgers were recomputed and the public head checksum matched across clients. Ring peer adapters agreed within numerical tolerance in all runs. Calibration and adaptation used idle RTX 3090s, with physical card 3 excluded.

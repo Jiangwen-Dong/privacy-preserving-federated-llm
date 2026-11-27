@@ -25,6 +25,7 @@ from .data import (
 )
 from .model import build_model, evaluate, train_round
 from .privacy import PrivacyLedger
+from .public_head import initialize_public_head
 
 
 def positive_int(value):
@@ -72,6 +73,9 @@ def parse_args():
     parser.add_argument("--data-dir", help="Prepared Banking77 client shards and public holdout.")
     parser.add_argument("--client-id", type=int,
                         help="Select a prepared Banking77 shard for single-process local training.")
+    parser.add_argument("--public-head", help="Directory containing a calibrated Banking77 intent head.")
+    parser.add_argument("--freeze-intent-head", action="store_true",
+                        help="Keep the calibrated intent head fixed during adaptation.")
     args = parser.parse_args()
     if args.delta >= 1:
         parser.error("--delta must be less than one")
@@ -83,6 +87,10 @@ def parse_args():
         parser.error("--client-id and --eval-split validation require Banking77")
     if args.client_id is not None and args.client_id < 0:
         parser.error("--client-id must be nonnegative")
+    if args.public_head is not None and args.task != "banking77":
+        parser.error("--public-head requires Banking77")
+    if args.freeze_intent_head and args.public_head is None:
+        parser.error("--freeze-intent-head requires --public-head")
     args.no_dp = args.no_dp or args.clip_only
     if args.no_dp and args.max_epsilon is not None:
         parser.error("--max-epsilon requires DP")
@@ -99,9 +107,13 @@ def load_parameters(parameters, vector):
 
 
 @torch.no_grad()
-def check_federation(args, data, model, nodes):
-    shared_args = {key: value for key, value in vars(args).items() if key not in {"data_dir", "run_dir"}}
-    payload = {"args": shared_args, "benchmark": data.benchmark, "model_revision": MODEL_REVISION}
+def check_federation(args, data, model, nodes, public_head_sha256):
+    paths = {"data_dir", "run_dir", "public_head"}
+    shared_args = {key: value for key, value in vars(args).items() if key not in paths}
+    payload = {
+        "args": shared_args, "benchmark": data.benchmark, "model_revision": MODEL_REVISION,
+        "public_head_sha256": public_head_sha256,
+    }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
     for name, parameter in model.named_parameters():
         if parameter.requires_grad:
@@ -142,9 +154,14 @@ def run(args, rank, nodes, device):
         noise_rng.seed()
 
     model = build_model(args.task, data, device)
+    public_head_sha256 = None
+    if args.public_head is not None:
+        public_head_sha256 = initialize_public_head(
+            model, data, args.public_head, args.max_length, freeze=args.freeze_intent_head
+        )
     parameters = [param for param in model.parameters() if param.requires_grad]
     if nodes > 1:
-        check_federation(args, data, model, nodes)
+        check_federation(args, data, model, nodes, public_head_sha256)
     output = None
     if args.run_dir:
         output = Path(args.run_dir) / f"node-{rank}"
@@ -155,6 +172,7 @@ def run(args, rank, nodes, device):
         "world_size": nodes,
         "node": rank,
         "shard_id": shard,
+        "public_head_sha256": public_head_sha256,
         "train_examples": len(data.train),
         "trainable_parameters": sum(param.numel() for param in parameters),
         "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
