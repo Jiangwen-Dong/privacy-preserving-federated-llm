@@ -1,0 +1,113 @@
+"""PEFT model construction, local training, and public holdout evaluation."""
+
+import torch
+import torch.nn.functional as F
+from peft import LoraConfig, TaskType, get_peft_model
+from transformers import (
+    AutoModelForSequenceClassification,
+    Qwen2Config,
+    Qwen2ForSequenceClassification,
+)
+
+from .data import MODEL_ID, MODEL_REVISION
+
+
+def build_model(task, data, device):
+    label_options = {
+        "pad_token_id": data.pad_token_id,
+        "id2label": dict(enumerate(data.label_names)),
+        "label2id": {name: index for index, name in enumerate(data.label_names)},
+        "num_labels": len(data.label_names),
+        "use_cache": False,
+    }
+    if task == "synthetic":
+        config = Qwen2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            **label_options,
+        )
+        base = Qwen2ForSequenceClassification(config)
+    else:
+        base = AutoModelForSequenceClassification.from_pretrained(
+            MODEL_ID,
+            revision=MODEL_REVISION,
+            dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+            use_safetensors=True,
+            **label_options,
+        )
+    model = get_peft_model(
+        base,
+        LoraConfig(
+            task_type=TaskType.SEQ_CLS,
+            r=8,
+            lora_alpha=16,
+            target_modules=["q_proj", "v_proj"],
+            modules_to_save=["score"],
+        ),
+    ).to(device)
+    for param in model.parameters():
+        if param.requires_grad:
+            param.data = param.data.float()
+    return model
+
+
+def logits(model, ids, mask, device):
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        return model(input_ids=ids.to(device), attention_mask=mask.to(device)).logits.float()
+
+
+def train_round(model, params, train, args, device, sampler, noise_rng):
+    model.train()
+    optimizer = torch.optim.AdamW(params, lr=args.lr)
+
+    for _ in range(args.local_steps):
+        indices = sampler.sample(range(len(train)), args.batch_size)
+        if args.no_dp:
+            optimizer.zero_grad(set_to_none=True)
+            ids, mask, labels = train[indices]
+            F.cross_entropy(logits(model, ids, mask, device), labels.to(device)).backward()
+        else:
+            sums = [torch.zeros_like(param) for param in params]
+            for index in indices:
+                optimizer.zero_grad(set_to_none=True)
+                ids, mask, label = train[index : index + 1]
+                F.cross_entropy(logits(model, ids, mask, device), label.to(device)).backward()
+                torch.nn.utils.clip_grad_norm_(params, args.clip, error_if_nonfinite=True)
+                for total, param in zip(sums, params, strict=True):
+                    total.add_(param.grad)
+
+            # Under replace-one adjacency the clipped sum has sensitivity 2C.
+            noise_std = 2 * args.clip * args.noise_multiplier
+            for total, param in zip(sums, params, strict=True):
+                noise = torch.randn(
+                    total.shape, generator=noise_rng, device=device, dtype=total.dtype
+                )
+                param.grad = total.add_(noise, alpha=noise_std).div_(args.batch_size)
+        optimizer.step()
+
+
+@torch.no_grad()
+def evaluate(model, test, num_labels, device, batch_size, limit, seed):
+    model.eval()
+    indices = torch.arange(len(test))
+    if limit is not None and limit < len(test):
+        indices = torch.randperm(len(test), generator=torch.Generator().manual_seed(seed))[:limit]
+    confusion = torch.zeros(num_labels, num_labels, dtype=torch.int64)
+    for batch in indices.split(batch_size):
+        ids, mask, target = test[batch]
+        predicted = logits(model, ids, mask, device).argmax(dim=-1).cpu()
+        confusion += torch.bincount(
+            target * num_labels + predicted, minlength=num_labels**2
+        ).view_as(confusion)
+    correct = confusion.diag()
+    denominator = confusion.sum(dim=0) + confusion.sum(dim=1)
+    f1 = 2 * correct / denominator.clamp_min(1)
+    return {
+        "accuracy": correct.sum().item() / len(indices),
+        "macro_f1": f1.mean().item(),
+        "eval_examples": len(indices),
+    }
