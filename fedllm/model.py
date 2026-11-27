@@ -60,13 +60,13 @@ def logits(model, ids, mask, device):
         return model(input_ids=ids.to(device), attention_mask=mask.to(device)).logits.float()
 
 
-def train_round(model, params, train, args, device, sampler, noise_rng):
+def train_round(model, params, train, args, device, sampler, noise_rng, privacy):
     model.train()
     optimizer = torch.optim.AdamW(params, lr=args.lr)
 
     for _ in range(args.local_steps):
         indices = sampler.sample(range(len(train)), args.batch_size)
-        if args.no_dp:
+        if privacy is None:
             optimizer.zero_grad(set_to_none=True)
             ids, mask, labels = train[indices]
             F.cross_entropy(logits(model, ids, mask, device), labels.to(device)).backward()
@@ -76,18 +76,21 @@ def train_round(model, params, train, args, device, sampler, noise_rng):
                 optimizer.zero_grad(set_to_none=True)
                 ids, mask, label = train[index : index + 1]
                 F.cross_entropy(logits(model, ids, mask, device), label.to(device)).backward()
-                torch.nn.utils.clip_grad_norm_(params, args.clip, error_if_nonfinite=True)
+                for param in params:
+                    param.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+                torch.nn.utils.clip_grad_norm_(params, privacy.clip)
                 for total, param in zip(sums, params, strict=True):
                     total.add_(param.grad)
 
             # Under replace-one adjacency the clipped sum has sensitivity 2C.
-            noise_std = 2 * args.clip * args.noise_multiplier
             for total, param in zip(sums, params, strict=True):
                 noise = torch.randn(
                     total.shape, generator=noise_rng, device=device, dtype=total.dtype
                 )
-                param.grad = total.add_(noise, alpha=noise_std).div_(args.batch_size)
+                param.grad = total.add_(noise, alpha=privacy.noise_stddev).div_(privacy.batch_size)
         optimizer.step()
+        if privacy is not None:
+            privacy.steps += 1
 
 
 @torch.no_grad()

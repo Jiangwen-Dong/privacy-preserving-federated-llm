@@ -17,8 +17,8 @@ def main():
         inputs = torch.arange(nodes * 7, dtype=torch.float32).reshape(nodes, 7) / 13
         expected = inputs.mean(dim=0)
         payload_size = inputs[rank].numel() * inputs[rank].element_size()
-        for mode in ("local", "ring", "central"):
-            result, payload = aggregate_update(inputs[rank].clone(), mode, rank, nodes)
+        for round_no, mode in enumerate(("local", "ring", "central"), start=1):
+            result, payload = aggregate_update(inputs[rank].clone(), mode, rank, nodes, round_no)
             torch.testing.assert_close(
                 result, inputs[rank] if mode == "local" else expected, rtol=1e-6, atol=1e-7
             )

@@ -1,6 +1,7 @@
 """Run one federated client per torchrun rank."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -23,7 +24,7 @@ from .data import (
     synthetic_data,
 )
 from .model import build_model, evaluate, train_round
-from .privacy import training_epsilon
+from .privacy import PrivacyLedger
 
 
 def positive_int(value):
@@ -51,7 +52,6 @@ def parse_args():
     parser.add_argument("--eval-batch-size", type=positive_int, default=64)
     parser.add_argument("--eval-limit", type=positive_int)
     parser.add_argument("--max-length", type=positive_int, default=64)
-    parser.add_argument("--alpha", type=positive_float, default=0.5)
     parser.add_argument("--lr", type=positive_float, default=5e-4)
     parser.add_argument("--clip", type=positive_float, default=1.0)
     parser.add_argument(
@@ -61,14 +61,20 @@ def parse_args():
         help="Gaussian standard deviation as a multiple of 2 × clip",
     )
     parser.add_argument("--delta", type=positive_float, default=1e-5)
+    parser.add_argument("--max-epsilon", type=positive_float, help="Abort before training if any rank exceeds this budget.")
     parser.add_argument("--no-dp", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-dir")
+    parser.add_argument("--data-dir", help="Prepared Banking77 client shards and public holdout.")
     args = parser.parse_args()
     if args.delta >= 1:
         parser.error("--delta must be less than one")
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 2³² − 1")
+    if args.task == "banking77" and not args.data_dir:
+        parser.error("Banking77 requires --data-dir from python -m fedllm.prepare")
+    if args.no_dp and args.max_epsilon is not None:
+        parser.error("--max-epsilon requires DP")
     return args
 
 
@@ -81,29 +87,55 @@ def load_parameters(parameters, vector):
         offset = end
 
 
+@torch.no_grad()
+def check_federation(args, data, model, nodes):
+    shared_args = {key: value for key, value in vars(args).items() if key not in {"data_dir", "run_dir"}}
+    payload = {"args": shared_args, "benchmark": data.benchmark, "model_revision": MODEL_REVISION}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            digest.update(f"{name}:{tuple(parameter.shape)}".encode())
+            digest.update(parameter.detach().cpu().contiguous().numpy().tobytes())
+    local = torch.tensor(list(digest.digest()), dtype=torch.uint8)
+    peers = [torch.empty_like(local) for _ in range(nodes)]
+    dist.all_gather(peers, local)
+    if any(not torch.equal(local, peer) for peer in peers):
+        raise ValueError("Ranks disagree on the benchmark, run configuration, or initial adapter")
+
+
 def run(args, rank, nodes, device):
     torch.manual_seed(args.seed)
     if args.task == "banking77":
-        data = load_banking77(rank, nodes, args.seed, args.alpha, args.max_length, args.batch_size)
+        data = load_banking77(args.data_dir, rank, nodes, args.max_length)
     else:
         data = synthetic_data(rank, args.seed, args.max_length)
     if args.batch_size > len(data.train):
         raise ValueError("--batch-size exceeds the size of this client's training partition")
 
-    output = None
-    if args.run_dir:
-        output = Path(args.run_dir) / f"node-{rank}"
-        output.mkdir(parents=True, exist_ok=False)
-
-    model = build_model(args.task, data, device)
-    parameters = [param for param in model.parameters() if param.requires_grad]
+    privacy = None
     if args.no_dp:
         sampler = random.Random(args.seed + rank)
         noise_rng = None
     else:
+        privacy = PrivacyLedger(
+            len(data.train), args.batch_size, args.clip, args.noise_multiplier, args.delta
+        )
+        if args.max_epsilon is not None:
+            planned = privacy.epsilon_after(args.rounds * args.local_steps)
+            if planned > args.max_epsilon:
+                raise ValueError(f"Node {rank} planned ε={planned:.6g} exceeds --max-epsilon")
         sampler = random.SystemRandom()
         noise_rng = torch.Generator(device=device)
         noise_rng.seed()
+
+    model = build_model(args.task, data, device)
+    parameters = [param for param in model.parameters() if param.requires_grad]
+    if nodes > 1:
+        check_federation(args, data, model, nodes)
+    output = None
+    if args.run_dir:
+        output = Path(args.run_dir) / f"node-{rank}"
+        output.mkdir(parents=True, exist_ok=False)
 
     config = {
         **vars(args),
@@ -121,6 +153,8 @@ def run(args, rank, nodes, device):
             dataset=DATASET_ID,
             dataset_revision=DATASET_REVISION,
         )
+        config["partition_seed"] = data.benchmark["seed"]
+        config["partition_alpha"] = data.benchmark["alpha"]
     print(json.dumps({"event": "config", **config}), flush=True)
     if nodes > 1:
         dist.barrier()
@@ -133,7 +167,7 @@ def run(args, rank, nodes, device):
         step_start = perf_counter()
         if args.mode != "local":
             start_vector = parameters_to_vector(parameters).detach()
-        train_round(model, parameters, data.train, args, device, sampler, noise_rng)
+        train_round(model, parameters, data.train, args, device, sampler, noise_rng, privacy)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         trained = perf_counter()
@@ -141,7 +175,7 @@ def run(args, rank, nodes, device):
         payload_bytes = 0
         if args.mode != "local":
             update = (parameters_to_vector(parameters).detach() - start_vector).cpu()
-            average, payload_bytes = aggregate_update(update, args.mode, rank, nodes)
+            average, payload_bytes = aggregate_update(update, args.mode, rank, nodes, round_no)
             load_parameters(parameters, start_vector + average.to(device))
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -153,6 +187,7 @@ def run(args, rank, nodes, device):
             "round_s": finished - step_start,
             "sent_payload_bytes": payload_bytes,
             "received_payload_bytes": payload_bytes,
+            "completed_private_steps": privacy.steps if privacy is not None else 0,
         }
         rounds.append(metrics)
         print(json.dumps({"event": "round", "node": rank, **metrics}), flush=True)
@@ -163,16 +198,14 @@ def run(args, rank, nodes, device):
         model, data.test, len(data.label_names), device,
         args.eval_batch_size, args.eval_limit, args.seed,
     )
-    epsilon = None if args.no_dp else training_epsilon(
-        len(data.train), args.batch_size, args.noise_multiplier,
-        args.rounds * args.local_steps, args.delta,
-    )
+    epsilon = None if privacy is None else privacy.epsilon_after(privacy.steps)
     summary = {
         **heldout,
         "total_train_s": total_train_s,
         "peak_train_vram_bytes": peak_vram_bytes,
         "epsilon": epsilon,
         "delta": None if args.no_dp else args.delta,
+        "privacy": None if privacy is None else privacy.evidence(),
     }
     means = torch.tensor([heldout["accuracy"], heldout["macro_f1"]], dtype=torch.float64)
     maximums = torch.tensor([total_train_s, epsilon or 0], dtype=torch.float64)

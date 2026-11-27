@@ -1,6 +1,8 @@
-"""Public benchmark data and fixed label-skewed client partitions."""
+"""Load one client's prepared benchmark shard and the public holdout."""
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 from torch.utils.data import TensorDataset
@@ -17,48 +19,53 @@ class TaskData:
     test: TensorDataset
     label_names: list[str]
     pad_token_id: int
+    benchmark: dict | None = None
 
 
-def load_banking77(rank, nodes, seed, alpha, max_length, batch_size):
-    from datasets import load_dataset
-    from flwr_datasets.partitioner import DirichletPartitioner
+def read_client_records(data_dir, rank, nodes):
+    root = Path(data_dir)
+    benchmark = json.loads((root / "public/benchmark.json").read_text(encoding="utf-8"))
+    if benchmark["dataset_revision"] != DATASET_REVISION or benchmark["nodes"] != nodes:
+        raise ValueError("Prepared Banking77 revision or node count does not match this run")
+
+    def read_jsonl(path):
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        if not rows:
+            raise ValueError(f"Empty split at {path}")
+        return rows
+
+    train = read_jsonl(root / f"node-{rank}/train.jsonl")
+    test = read_jsonl(root / "public/test.jsonl")
+    return train, test, benchmark
+
+
+def load_banking77(data_dir, rank, nodes, max_length):
     from transformers import AutoTokenizer
 
-    dataset = load_dataset(DATASET_ID, revision=DATASET_REVISION)
-    train = dataset["train"]
-    if batch_size * nodes > len(train):
-        raise ValueError("Each node needs at least one full training batch")
-    if nodes > 1:
-        partitioner = DirichletPartitioner(
-            num_partitions=nodes,
-            partition_by="label",
-            alpha=alpha,
-            min_partition_size=batch_size,
-            seed=seed,
-        )
-        partitioner.dataset = train
-        train = partitioner.load_partition(rank)
-
+    train, test, benchmark = read_client_records(data_dir, rank, nodes)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     tokenizer.padding_side = "right"
 
     def encode(split):
         tokens = tokenizer(
-            split["text"],
+            [row["text"] for row in split],
             padding="max_length",
             truncation=True,
             max_length=max_length,
             return_tensors="pt",
         )
         return TensorDataset(
-            tokens["input_ids"], tokens["attention_mask"], torch.tensor(split["label"])
+            tokens["input_ids"],
+            tokens["attention_mask"],
+            torch.tensor([row["label"] for row in split]),
         )
 
     return TaskData(
         encode(train),
-        encode(dataset["test"]),
-        dataset["train"].features["label"].names,
+        encode(test),
+        benchmark["label_names"],
         tokenizer.pad_token_id,
+        benchmark,
     )
 
 
