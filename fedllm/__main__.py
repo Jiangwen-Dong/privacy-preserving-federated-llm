@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch.nn.utils import parameters_to_vector
 
-from .aggregation import aggregate_update
+from .aggregation import aggregate_update, require_same_fingerprint
 from .data import (
     DATASET_ID,
     DATASET_REVISION,
@@ -107,7 +107,7 @@ def load_parameters(parameters, vector):
 
 
 @torch.no_grad()
-def check_federation(args, data, model, nodes, public_head_sha256):
+def check_federation(args, data, model, public_head_sha256):
     paths = {"data_dir", "run_dir", "public_head"}
     shared_args = {key: value for key, value in vars(args).items() if key not in paths}
     payload = {
@@ -119,11 +119,7 @@ def check_federation(args, data, model, nodes, public_head_sha256):
         if parameter.requires_grad:
             digest.update(f"{name}:{tuple(parameter.shape)}".encode())
             digest.update(parameter.detach().cpu().contiguous().numpy().tobytes())
-    local = torch.tensor(list(digest.digest()), dtype=torch.uint8)
-    peers = [torch.empty_like(local) for _ in range(nodes)]
-    dist.all_gather(peers, local)
-    if any(not torch.equal(local, peer) for peer in peers):
-        raise ValueError("Ranks disagree on the benchmark, run configuration, or initial adapter")
+    require_same_fingerprint(digest.digest())
 
 
 def run(args, rank, nodes, device):
@@ -161,7 +157,7 @@ def run(args, rank, nodes, device):
         )
     parameters = [param for param in model.parameters() if param.requires_grad]
     if nodes > 1:
-        check_federation(args, data, model, nodes, public_head_sha256)
+        check_federation(args, data, model, public_head_sha256)
     output = None
     if args.run_dir:
         output = Path(args.run_dir) / f"node-{rank}"

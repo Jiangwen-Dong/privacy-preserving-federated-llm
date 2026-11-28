@@ -10,6 +10,7 @@ from transformers import (
 )
 
 from .data import MODEL_ID, MODEL_REVISION
+from .metrics import classification_scores
 
 
 def build_model(task, data, device):
@@ -109,11 +110,4 @@ def evaluate(model, test, num_labels, device, batch_size, limit, seed):
         confusion += torch.bincount(
             target * num_labels + predicted, minlength=num_labels**2
         ).view_as(confusion)
-    correct = confusion.diag()
-    denominator = confusion.sum(dim=0) + confusion.sum(dim=1)
-    f1 = 2 * correct / denominator.clamp_min(1)
-    return {
-        "accuracy": correct.sum().item() / len(indices),
-        "macro_f1": f1.mean().item(),
-        "eval_examples": len(indices),
-    }
+    return classification_scores(confusion)

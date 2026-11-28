@@ -5,6 +5,14 @@ import torch.distributed as dist
 from flwr.server.strategy.aggregate import aggregate
 
 
+def require_same_fingerprint(digest):
+    local = torch.tensor(list(digest), dtype=torch.uint8)
+    peers = [torch.empty_like(local) for _ in range(dist.get_world_size())]
+    dist.all_gather(peers, local)
+    if any(not torch.equal(local, peer) for peer in peers):
+        raise ValueError("Ranks disagree on the benchmark, run configuration, or initial model state")
+
+
 def ring_average(update, rank, nodes, round_no):
     """Circulate each update once around the other peers and average locally."""
     previous_rank = (rank - 1) % nodes

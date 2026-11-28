@@ -1,0 +1,82 @@
+"""Compare central and ring aggregation on identical public FP32 vectors."""
+
+import argparse
+import json
+from datetime import timedelta
+from pathlib import Path
+from time import perf_counter
+
+import torch
+import torch.distributed as dist
+
+from .aggregation import aggregate_update
+
+UPDATE_SIZES = {"logit-diagonal": 154, "pca128": 9856, "full-head": 68992, "warm-lora": 609664}
+
+
+def measure(args):
+    rank, nodes = dist.get_rank(), dist.get_world_size()
+    if nodes < 2:
+        raise ValueError("The transport benchmark needs at least two ranks")
+    result = {"transport": "Gloo TCP", "ranks": nodes, "warmup": args.warmup,
+              "repeats": args.repeats, "sizes": {}}
+    tag = 1
+    for variant, dimension in UPDATE_SIZES.items():
+        generator = torch.Generator().manual_seed(42)
+        updates = torch.randn(nodes, dimension, generator=generator)
+        expected = updates.mean(dim=0)
+        latency = {"central": [], "ring": []}
+        payloads = {}
+        for step in range(args.warmup + args.repeats):
+            modes = ("central", "ring") if step % 2 == 0 else ("ring", "central")
+            for mode in modes:
+                dist.barrier()
+                start = perf_counter()
+                output, sent = aggregate_update(updates[rank].clone(), mode, rank, nodes, tag)
+                elapsed = perf_counter() - start
+                tag += 1
+                timing = torch.tensor(elapsed, dtype=torch.float64)
+                dist.all_reduce(timing, op=dist.ReduceOp.MAX)
+                if step in (0, args.warmup + args.repeats - 1):
+                    torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
+                if step == 0:
+                    aggregate_bytes = torch.tensor(sent, dtype=torch.int64)
+                    dist.all_reduce(aggregate_bytes)
+                    payloads[mode] = aggregate_bytes.item()
+                if step >= args.warmup:
+                    latency[mode].append(timing.item() * 1000)
+        sizes = {"fp32_parameters": dimension}
+        for mode in ("central", "ring"):
+            timings = torch.tensor(latency[mode], dtype=torch.float64)
+            sizes[mode] = {
+                "median_max_ms": timings.quantile(0.5).item(),
+                "p95_max_ms": timings.quantile(0.95).item(),
+                "sent_payload_bytes_per_round": payloads[mode],
+            }
+        result["sizes"][variant] = sizes
+    if rank == 0:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("x", encoding="utf-8") as file:
+            json.dump(result, file, indent=2)
+            file.write("\n")
+        print(json.dumps(result), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--warmup", type=int, default=8)
+    parser.add_argument("--repeats", type=int, default=60)
+    args = parser.parse_args()
+    if args.warmup < 0 or args.repeats < 2:
+        parser.error("Use nonnegative warmup and at least two repetitions")
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", timeout=timedelta(minutes=3))
+    try:
+        measure(args)
+    finally:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

@@ -28,6 +28,9 @@ def verify_run(root):
         common = {key: config[key] for key in keys}
         common["public_head_sha256"] = config.get("public_head_sha256")
         common["freeze_intent_head"] = config.get("freeze_intent_head", False)
+        common["feature_view"] = config.get("feature_view")
+        common["public_basis_sha256"] = config.get("public_basis_sha256")
+        common["benchmark_sha256"] = config.get("benchmark_sha256")
         if shared_config is None:
             shared_config = common
         elif common != shared_config:

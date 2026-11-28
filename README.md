@@ -87,7 +87,9 @@ One run per arm used the pilot commands above and all 3,080 held-out examples. T
 | Ring averaging with DP | 1.01% | 0.66% | 1.368 | 1.03 GiB |
 | Ring averaging without DP, public data | 49.22% | 45.07% | — | 3.25 GiB |
 
-The hardware and task are suitable for this intent-classification benchmark. The DP arms were near the 1.30% uniform-guess accuracy on the balanced holdout, so this pilot establishes protocol execution and privacy accounting. Useful DP task performance remains to be demonstrated.
+The hardware and task are suitable for this intent-classification benchmark. The DP arms were near the 1.30% uniform-guess accuracy on the balanced holdout, so this pilot establishes protocol execution and privacy accounting. It left open whether private adaptation could reach useful task performance.
+
+The follow-up studies evaluate [public calibration and private LoRA](docs/dp-utility-plan.md) and [private residual heads on frozen Qwen features](docs/residual-head-study.md).
 
 ## Privacy scope
 

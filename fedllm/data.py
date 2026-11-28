@@ -55,29 +55,33 @@ def read_client_records(data_dir, rank, nodes, eval_split="test"):
     return train, evaluation, benchmark
 
 
-def encode_banking77(train, evaluation, benchmark, max_length):
+def banking77_tokenizer():
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     tokenizer.padding_side = "right"
+    return tokenizer
 
-    def encode(split):
-        tokens = tokenizer(
-            [row["text"] for row in split],
-            padding="max_length",
-            truncation=True,
-            max_length=max_length,
-            return_tensors="pt",
-        )
-        return TensorDataset(
-            tokens["input_ids"],
-            tokens["attention_mask"],
-            torch.tensor([row["label"] for row in split]),
-        )
 
+def encode_records(records, tokenizer, max_length):
+    tokens = tokenizer(
+        [row["text"] for row in records],
+        padding="max_length",
+        truncation=True,
+        max_length=max_length,
+        return_tensors="pt",
+    )
+    return TensorDataset(
+        tokens["input_ids"], tokens["attention_mask"],
+        torch.tensor([row["label"] for row in records]),
+    )
+
+
+def encode_banking77(train, evaluation, benchmark, max_length):
+    tokenizer = banking77_tokenizer()
     return TaskData(
-        encode(train),
-        encode(evaluation),
+        encode_records(train, tokenizer, max_length),
+        encode_records(evaluation, tokenizer, max_length),
         benchmark["label_names"],
         tokenizer.pad_token_id,
         benchmark,
