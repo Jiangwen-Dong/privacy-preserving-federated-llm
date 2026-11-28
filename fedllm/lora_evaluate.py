@@ -1,0 +1,155 @@
+"""Verify saved LoRA checkpoints and evaluate their public-holdout scores."""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+from peft import get_peft_model_state_dict, set_peft_model_state_dict
+from safetensors.torch import load_file
+
+from .data import BENCHMARKS, benchmark_tokenizer, encode_records, read_benchmark, read_records
+from .metrics import classification_scores
+from .model import build_model, confusion_matrix
+from .public_head import initialize_public_head
+from .verify import verify_run
+
+
+def checkpoint_tensors(path, reference, trainable_count):
+    stored = load_file(path / "adapter/adapter_model.safetensors")
+    if stored.keys() != reference.keys() or sum(weight.numel() for weight in stored.values()) != trainable_count:
+        raise ValueError(f"Expected the same trainable tensors as in the live model at {path}")
+    for key, tensor in stored.items():
+        if tensor.shape != reference[key].shape or tensor.dtype != torch.float32 or not tensor.isfinite().all():
+            raise ValueError(f"Invalid trainable tensor {key} at {path}")
+    return stored
+
+
+def install_tensors(model, tensors):
+    result = set_peft_model_state_dict(model, dict(tensors))
+    if result.unexpected_keys:
+        raise ValueError(f"Unexpected checkpoint tensors: {result.unexpected_keys}")
+    reloaded = get_peft_model_state_dict(model)
+    for key, tensor in tensors.items():
+        torch.testing.assert_close(reloaded[key].cpu(), tensor, rtol=0, atol=0)
+
+
+def mean_tensors(checkpoints):
+    return {
+        key: torch.stack([checkpoint[key] for checkpoint in checkpoints]).mean(dim=0)
+        for key in checkpoints[0]
+    }
+
+
+def site_macro_f1(confusion, label_counts):
+    support = confusion.sum(dim=1)
+    if label_counts.shape != support.shape or (label_counts < 0).any() or label_counts.sum() <= 0:
+        raise ValueError("Invalid site label counts for the public benchmark")
+    if ((label_counts > 0) & (support == 0)).any():
+        raise ValueError("Public holdout has no examples for a site intent")
+    weighted = confusion.double() / support.clamp_min(1)[:, None] * label_counts[:, None]
+    denominator = weighted.sum(dim=0) + weighted.sum(dim=1)
+    present = label_counts > 0
+    return (2 * weighted.diag()[present] / denominator[present]).mean().item()
+
+
+def evaluate_run(args):
+    paths = sorted(args.run_dir.glob("node-*/metrics.json"), key=lambda path: int(path.parent.name[5:]))
+    if not paths:
+        raise ValueError("No saved training reports")
+    reports = [json.loads(path.read_text()) for path in paths]
+    config = reports[0]["config"]
+    task = config["task"]
+    if task not in BENCHMARKS or config["freeze_intent_head"] or not config["public_head_sha256"]:
+        raise ValueError("Expected warm-start benchmark LoRA with a trainable intent head")
+    if len(paths) != config["world_size"]:
+        raise ValueError("Missing client checkpoints")
+    privacy = None if config["no_dp"] else verify_run(args.run_dir)
+    benchmark = read_benchmark(args.data_dir, task)
+    digest = hashlib.sha256(json.dumps(benchmark, sort_keys=True).encode()).hexdigest()
+    if config.get("benchmark_sha256", digest) != digest:
+        raise ValueError("Checkpoint benchmark differs from the requested public split")
+    if config.get("partition_seed") != benchmark.get("partition_seed", benchmark["seed"]):
+        raise ValueError("Checkpoint partition seed differs from the requested partition")
+    tokenizer = benchmark_tokenizer()
+    split = args.split or config["eval_split"]
+    audit = None if args.partition_audit is None else json.loads(args.partition_audit.read_text())
+    if audit is not None and audit["partition_seed"] != config["partition_seed"]:
+        raise ValueError("Public partition audit belongs to a different partition")
+    checksum = None if audit is None else audit["public_sha256"][split]
+    rows = read_records(args.data_dir / f"public/{split}.jsonl", checksum)
+    test = encode_records(rows, tokenizer, config["max_length"])
+    device = torch.device(args.device)
+    torch.manual_seed(config["seed"])
+    data = SimpleNamespace(label_names=benchmark["label_names"], pad_token_id=tokenizer.pad_token_id,
+                           benchmark=benchmark)
+    model = build_model(task, data, device)
+    head_digest = initialize_public_head(model, data, args.public_head, config["max_length"])
+    if head_digest != config["public_head_sha256"]:
+        raise ValueError("Run and public initialization differ")
+    reference = get_peft_model_state_dict(model)
+    checkpoints = [
+        checkpoint_tensors(path.parent, reference, config["trainable_parameters"]) for path in paths
+    ]
+    classes = len(data.label_names)
+    counts = None if audit is None else torch.tensor(audit["label_counts"])
+    if counts is not None and (counts.shape != (len(paths), classes)
+                               or counts.sum(dim=1).tolist() != benchmark["shard_sizes"]):
+        raise ValueError("Expected one public label histogram per site")
+
+    def score(tensors, sites):
+        install_tensors(model, tensors)
+        confusion = confusion_matrix(model, test, classes, device, config["eval_batch_size"], None, config["seed"])
+        result = classification_scores(confusion)
+        if counts is not None:
+            result["site_macro_f1"] = [site_macro_f1(confusion, counts[site]) for site in sites]
+        return result
+
+    result = {"mode": config["mode"], "split": split, "privacy": privacy,
+              "seed": config["seed"], "partition_seed": config["partition_seed"]}
+    check_logged_scores = (split == config["eval_split"] and config["eval_limit"] is None
+                           and args.device == config["device"])
+    if config["mode"] == "local":
+        scores = [score(weights, [rank]) for rank, weights in enumerate(checkpoints)]
+        result.update(clients=scores, one_time_average=score(mean_tensors(checkpoints), range(len(paths))))
+    else:
+        maximum_difference = 0.0
+        for peer in checkpoints[1:]:
+            for key, weight in checkpoints[0].items():
+                torch.testing.assert_close(peer[key], weight, rtol=1e-5, atol=1e-6)
+                maximum_difference = max(maximum_difference, (peer[key] - weight).abs().max().item())
+        shared = score(checkpoints[0], range(len(paths)))
+        result.update(shared=shared, max_peer_difference=maximum_difference)
+        scores = [shared]
+        if check_logged_scores:
+            scores.extend(score(peer, ()) for peer in checkpoints[1:])
+    if check_logged_scores:
+        for observed, report in zip(scores, reports, strict=True):
+            for key in ("macro_f1", "accuracy"):
+                expected = report["summary"][key]
+                if not math.isclose(observed[key], expected, abs_tol=1e-7):
+                    rank = report["config"]["node"]
+                    raise ValueError(
+                        f"Rank {rank} reloaded {key} ({observed[key]:.9f}) differs from "
+                        f"its logged score ({expected:.9f})"
+                    )
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--public-head", type=Path, required=True)
+    parser.add_argument("--partition-audit", type=Path, help="Public split hashes and site label histograms.")
+    parser.add_argument("--split", choices=("validation", "test"))
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = parser.parse_args()
+    print(json.dumps(evaluate_run(args), indent=2))
+
+
+if __name__ == "__main__":
+    main()

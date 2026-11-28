@@ -35,7 +35,7 @@ class PublicHeadTests(unittest.TestCase):
                 "calibration_sha256": digest,
             }
             (public / "benchmark.json").write_text(json.dumps(benchmark))
-            with patch("fedllm.data.encode_banking77", side_effect=lambda *values: values):
+            with patch("fedllm.data.encode_benchmark", side_effect=lambda *values: values):
                 fit, holdout, manifest, size = load_public_calibration(root, 64)
             self.assertEqual(fit, [{"text": "calibration", "label": 0}])
             self.assertEqual(holdout, [{"text": "validation", "label": 1}])

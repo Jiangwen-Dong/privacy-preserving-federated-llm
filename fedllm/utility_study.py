@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from pathlib import Path
 
-from .data import DATASET_REVISION
+from .data import DATASET_REVISION, read_benchmark
 from .privacy import training_epsilon
 from .verify import verify_run
 
@@ -58,7 +58,8 @@ def choose_cards(count, *, up_to=False):
 
 def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12,
               lr=0.001, clip=1.0, sigma=1.0, cap=2, seed=42, split="validation",
-              control=None, devices=None, public_head=None, freeze_intent_head=False):
+              control=None, devices=None, public_head=None, freeze_intent_head=False,
+              local_timing=False, task="banking77"):
     if devices is None:
         devices = choose_cards(nodes)
     indices = [index for index, _ in devices]
@@ -68,7 +69,7 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
     if nodes > 1:
         command += ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={nodes}"]
     command += [
-        "-m", "fedllm", "--data-dir", str(data_dir), "--run-dir", str(output),
+        "-m", "fedllm", "--task", task, "--data-dir", str(data_dir), "--run-dir", str(output),
         "--device", "cuda", "--mode", mode, "--seed", str(seed),
         "--rounds", "4", "--local-steps", str(steps), "--batch-size", str(batch),
         "--eval-batch-size", "32", "--eval-split", split, "--lr", str(lr), "--clip", str(clip),
@@ -79,6 +80,8 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
         command += ["--public-head", str(public_head)]
     if freeze_intent_head:
         command += ["--freeze-intent-head"]
+    if local_timing:
+        command += ["--local-timing"]
     if control is None:
         command += ["--noise-multiplier", str(sigma), "--max-epsilon", str(cap), "--delta", str(DELTA)]
     else:
@@ -104,7 +107,8 @@ def collect_trial(root, name, indices):
     config = reports[0]["config"]
     split = config["eval_split"]
     summaries = [report["summary"] for report in reports]
-    expected_examples = 770 if split == "validation" else 3080
+    benchmark = read_benchmark(Path(config["data_dir"]), config["task"])
+    expected_examples = benchmark[f"{split}_records"]
     if any(summary["eval_examples"] != expected_examples for summary in summaries):
         raise ValueError(f"{name} has an unexpected evaluation count")
     privacy = None if config["no_dp"] else verify_run(output)
@@ -119,7 +123,7 @@ def collect_trial(root, name, indices):
         "freeze_intent_head": config.get("freeze_intent_head", False),
         "macro_f1": summaries[0]["mean_macro_f1"], "accuracy": summaries[0]["mean_accuracy"],
         "client_macro_f1": [summary["macro_f1"] for summary in summaries],
-        "privacy": privacy, "seconds": summaries[0]["max_train_s"],
+        "privacy": privacy, "seconds": max(summary["total_train_s"] for summary in summaries),
         "peak_train_vram_bytes": max(summary["peak_train_vram_bytes"] for summary in summaries),
         "sent_payload_bytes": sum(
             item["sent_payload_bytes"] for report in reports for item in report["rounds"]

@@ -12,6 +12,12 @@ MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
 MODEL_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 DATASET_ID = "PolyAI/banking77"
 DATASET_REVISION = "1846984189f2bc0ac51c6fc3a600fa9e1714e0c6"
+CLINC150_ID = "clinc/oos-eval"
+CLINC150_REVISION = "828f8093932c8fe6ca7936c3d2e52903b1c523de"
+BENCHMARKS = {
+    "banking77": (DATASET_ID, DATASET_REVISION),
+    "clinc150": (CLINC150_ID, CLINC150_REVISION),
+}
 
 
 @dataclass
@@ -23,10 +29,12 @@ class TaskData:
     benchmark: dict | None = None
 
 
-def read_benchmark(root):
+def read_benchmark(root, task=None):
     benchmark = json.loads((root / "public/benchmark.json").read_text(encoding="utf-8"))
-    if benchmark["dataset_revision"] != DATASET_REVISION:
-        raise ValueError("Prepared Banking77 revision does not match this run")
+    identity = (benchmark.get("dataset", DATASET_ID), benchmark["dataset_revision"])
+    allowed = BENCHMARKS.values() if task is None else (BENCHMARKS[task],)
+    if identity not in allowed:
+        raise ValueError("Prepared dataset identity or revision does not match this run")
     return benchmark
 
 
@@ -40,11 +48,11 @@ def read_records(path, expected_sha256=None):
     return rows
 
 
-def read_client_records(data_dir, rank, nodes, eval_split="test"):
+def read_client_records(data_dir, rank, nodes, eval_split="test", *, task=None):
     root = Path(data_dir)
-    benchmark = read_benchmark(root)
+    benchmark = read_benchmark(root, task)
     if nodes is not None and benchmark["nodes"] != nodes:
-        raise ValueError("Prepared Banking77 node count does not match this run")
+        raise ValueError("Prepared node count does not match this run")
     if not 0 <= rank < benchmark["nodes"]:
         raise ValueError(f"Client {rank} is outside the prepared shard set")
     if eval_split not in {"test", "validation"}:
@@ -55,7 +63,7 @@ def read_client_records(data_dir, rank, nodes, eval_split="test"):
     return train, evaluation, benchmark
 
 
-def banking77_tokenizer():
+def benchmark_tokenizer():
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
@@ -77,8 +85,8 @@ def encode_records(records, tokenizer, max_length):
     )
 
 
-def encode_banking77(train, evaluation, benchmark, max_length):
-    tokenizer = banking77_tokenizer()
+def encode_benchmark(train, evaluation, benchmark, max_length):
+    tokenizer = benchmark_tokenizer()
     return TaskData(
         encode_records(train, tokenizer, max_length),
         encode_records(evaluation, tokenizer, max_length),
@@ -88,19 +96,19 @@ def encode_banking77(train, evaluation, benchmark, max_length):
     )
 
 
-def load_banking77(data_dir, rank, nodes, max_length, eval_split="test"):
-    train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split)
-    return encode_banking77(train, evaluation, benchmark, max_length)
+def load_client_data(data_dir, rank, nodes, max_length, eval_split, *, task):
+    train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split, task=task)
+    return encode_benchmark(train, evaluation, benchmark, max_length)
 
 
 def load_public_calibration(data_dir, max_length):
     root = Path(data_dir)
     benchmark = read_benchmark(root)
     if not benchmark.get("calibration_records"):
-        raise ValueError("Prepare Banking77 with a disjoint public calibration split")
+        raise ValueError("Prepare the benchmark with a disjoint public calibration split")
     calibration = read_records(root / "public/calibration.jsonl", benchmark["calibration_sha256"])
     validation = read_records(root / "public/validation.jsonl")
-    return encode_banking77(calibration, validation, benchmark, max_length)
+    return encode_benchmark(calibration, validation, benchmark, max_length)
 
 
 def synthetic_data(rank, seed, max_length):

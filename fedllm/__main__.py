@@ -16,11 +16,10 @@ from torch.nn.utils import parameters_to_vector
 
 from .aggregation import aggregate_update, require_same_fingerprint
 from .data import (
-    DATASET_ID,
-    DATASET_REVISION,
+    BENCHMARKS,
     MODEL_ID,
     MODEL_REVISION,
-    load_banking77,
+    load_client_data,
     synthetic_data,
 )
 from .model import build_model, evaluate, train_round
@@ -45,7 +44,7 @@ def positive_float(value):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["local", "central", "ring"], default="ring")
-    parser.add_argument("--task", choices=["banking77", "synthetic"], default="banking77")
+    parser.add_argument("--task", choices=[*BENCHMARKS, "synthetic"], default="banking77")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     parser.add_argument("--rounds", type=positive_int, default=10)
     parser.add_argument("--local-steps", type=positive_int, default=20)
@@ -70,10 +69,12 @@ def parse_args():
                               help="Public-data diagnostic with clipping and zero noise.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--run-dir")
-    parser.add_argument("--data-dir", help="Prepared Banking77 client shards and public holdout.")
+    parser.add_argument("--local-timing", action="store_true",
+                        help="Keep timing in per-rank logs instead of reducing it across peers.")
+    parser.add_argument("--data-dir", help="Prepared client shards and public holdout.")
     parser.add_argument("--client-id", type=int,
-                        help="Select a prepared Banking77 shard for single-process local training.")
-    parser.add_argument("--public-head", help="Directory containing a calibrated Banking77 intent head.")
+                        help="Select a prepared shard for single-process local training.")
+    parser.add_argument("--public-head", help="Directory containing a calibrated public intent head.")
     parser.add_argument("--freeze-intent-head", action="store_true",
                         help="Keep the calibrated intent head fixed during adaptation.")
     args = parser.parse_args()
@@ -81,14 +82,14 @@ def parse_args():
         parser.error("--delta must be less than one")
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 2³² − 1")
-    if args.task == "banking77" and not args.data_dir:
-        parser.error("Banking77 requires --data-dir from python -m fedllm.prepare")
-    if args.task != "banking77" and (args.client_id is not None or args.eval_split != "test"):
-        parser.error("--client-id and --eval-split validation require Banking77")
+    if args.task in BENCHMARKS and not args.data_dir:
+        parser.error("The benchmark requires --data-dir from python -m fedllm.prepare")
+    if args.task == "synthetic" and (args.client_id is not None or args.eval_split != "test"):
+        parser.error("--client-id and --eval-split validation require a prepared benchmark")
     if args.client_id is not None and args.client_id < 0:
         parser.error("--client-id must be nonnegative")
-    if args.public_head is not None and args.task != "banking77":
-        parser.error("--public-head requires Banking77")
+    if args.public_head is not None and args.task == "synthetic":
+        parser.error("--public-head requires a prepared benchmark")
     if args.freeze_intent_head and args.public_head is None:
         parser.error("--freeze-intent-head requires --public-head")
     args.no_dp = args.no_dp or args.clip_only
@@ -125,9 +126,10 @@ def check_federation(args, data, model, public_head_sha256):
 def run(args, rank, nodes, device):
     torch.manual_seed(args.seed)
     shard = rank if args.client_id is None else args.client_id
-    if args.task == "banking77":
+    if args.task in BENCHMARKS:
         expected_nodes = nodes if args.client_id is None else None
-        data = load_banking77(args.data_dir, shard, expected_nodes, args.max_length, args.eval_split)
+        data = load_client_data(args.data_dir, shard, expected_nodes, args.max_length,
+                                args.eval_split, task=args.task)
     else:
         data = synthetic_data(rank, args.seed, args.max_length)
     if args.batch_size > len(data.train):
@@ -174,15 +176,19 @@ def run(args, rank, nodes, device):
         "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
         "torch_version": torch.__version__,
     }
-    if args.task == "banking77":
+    if args.task in BENCHMARKS:
+        dataset, revision = BENCHMARKS[args.task]
         config.update(
             model=MODEL_ID,
             model_revision=MODEL_REVISION,
-            dataset=DATASET_ID,
-            dataset_revision=DATASET_REVISION,
+            dataset=dataset,
+            dataset_revision=revision,
         )
-        config["partition_seed"] = data.benchmark["seed"]
+        config["partition_seed"] = data.benchmark.get("partition_seed", data.benchmark["seed"])
         config["partition_alpha"] = data.benchmark["alpha"]
+        config["benchmark_sha256"] = hashlib.sha256(
+            json.dumps(data.benchmark, sort_keys=True).encode()
+        ).hexdigest()
     print(json.dumps({"event": "config", **config}), flush=True)
     if nodes > 1:
         dist.barrier()
@@ -195,7 +201,7 @@ def run(args, rank, nodes, device):
         step_start = perf_counter()
         if args.mode != "local":
             start_vector = parameters_to_vector(parameters).detach()
-        train_round(
+        clipping = train_round(
             model, parameters, data.train, args, device, sampler, noise_rng, privacy,
             clip_only=args.clip_only,
         )
@@ -220,6 +226,8 @@ def run(args, rank, nodes, device):
             "received_payload_bytes": payload_bytes,
             "completed_private_steps": privacy.steps if privacy is not None else 0,
         }
+        if clipping is not None:
+            metrics.update(clipping)
         rounds.append(metrics)
         print(json.dumps({"event": "round", "node": rank, **metrics}), flush=True)
 
@@ -239,15 +247,18 @@ def run(args, rank, nodes, device):
         "privacy": None if privacy is None else privacy.evidence(),
     }
     means = torch.tensor([heldout["accuracy"], heldout["macro_f1"]], dtype=torch.float64)
-    maximums = torch.tensor([total_train_s, epsilon or 0], dtype=torch.float64)
+    maximums = torch.tensor(
+        [epsilon or 0] if args.local_timing else [epsilon or 0, total_train_s],
+        dtype=torch.float64,
+    )
     if nodes > 1:
         dist.all_reduce(means, op=dist.ReduceOp.SUM)
         dist.all_reduce(maximums, op=dist.ReduceOp.MAX)
     summary.update(
         mean_accuracy=means[0].item() / nodes,
         mean_macro_f1=means[1].item() / nodes,
-        max_train_s=maximums[0].item(),
-        max_epsilon=None if args.no_dp else maximums[1].item(),
+        max_train_s=None if args.local_timing else maximums[1].item(),
+        max_epsilon=None if args.no_dp else maximums[0].item(),
     )
     print(json.dumps({"event": "summary", "node": rank, **summary}), flush=True)
     if output is not None:
@@ -262,8 +273,8 @@ def main():
     args = parse_args()
     rank = int(os.environ.get("RANK", "0"))
     nodes = int(os.environ.get("WORLD_SIZE", "1"))
-    if (args.client_id is not None or args.clip_only) and (nodes != 1 or args.mode != "local"):
-        raise SystemExit("--client-id and --clip-only require single-process local training.")
+    if args.client_id is not None and (nodes != 1 or args.mode != "local"):
+        raise SystemExit("--client-id requires single-process local training.")
     if args.device == "cuda":
         if not torch.cuda.is_available():
             raise SystemExit("CUDA is unavailable. Install a CUDA build of PyTorch or use --device cpu.")

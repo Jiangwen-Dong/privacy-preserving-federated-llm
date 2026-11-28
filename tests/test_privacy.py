@@ -46,7 +46,7 @@ class PrivacyTests(unittest.TestCase):
             patch("fedllm.model.torch.randn", return_value=torch.ones_like(parameter)),
             patch.object(torch.optim.AdamW, "step"),
         ):
-            train_round(
+            counts = train_round(
                 torch.nn.Identity(), [parameter], train,
                 SimpleNamespace(lr=0.01, local_steps=1, batch_size=2),
                 torch.device("cpu"), random.SystemRandom(), torch.Generator(), ledger,
@@ -54,6 +54,7 @@ class PrivacyTests(unittest.TestCase):
         # Raw gradients are -5 and -2.5. Clip each to -1, add 1.5 and divide by 2.
         torch.testing.assert_close(parameter.grad, torch.tensor([-0.25]))
         self.assertEqual(ledger.steps, 1)
+        self.assertIsNone(counts)
 
     def test_clipping_only_averages_record_gradients_without_noise(self):
         parameter = torch.nn.Parameter(torch.zeros(1))
@@ -68,12 +69,13 @@ class PrivacyTests(unittest.TestCase):
             patch("fedllm.model.torch.randn", side_effect=AssertionError("noise in clipping-only arm")),
             patch.object(torch.optim.AdamW, "step"),
         ):
-            train_round(
+            counts = train_round(
                 torch.nn.Identity(), [parameter], train,
                 SimpleNamespace(lr=0.01, local_steps=1, batch_size=2, clip=1.0),
                 torch.device("cpu"), random.Random(42), None, None, clip_only=True,
             )
         torch.testing.assert_close(parameter.grad, torch.tensor([-1.0]))
+        self.assertEqual(counts, {"clipped_examples": 2, "processed_examples": 2})
 
     def test_verifier_uses_maximum_and_rejects_inconsistent_ledger(self):
         with tempfile.TemporaryDirectory() as directory:

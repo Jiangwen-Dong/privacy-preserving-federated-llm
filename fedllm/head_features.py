@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from .data import (
-    MODEL_REVISION, banking77_tokenizer, encode_records, read_benchmark, read_records,
+    MODEL_REVISION, benchmark_tokenizer, encode_records, read_benchmark, read_records,
 )
 from .model import build_model, logits
 from .public_head import initialize_public_head
@@ -58,7 +58,7 @@ def extract_features(model, dataset, device, batch_size):
 
 def create_cache(args, device):
     benchmark = read_benchmark(args.data_dir)
-    tokenizer = banking77_tokenizer()
+    tokenizer = benchmark_tokenizer()
     public = args.data_dir / "public"
     torch.manual_seed(42)
     data = SimpleNamespace(

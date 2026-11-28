@@ -2,9 +2,10 @@
 
 import argparse
 import json
+import math
 from datetime import timedelta
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 
 import torch
 import torch.distributed as dist
@@ -19,9 +20,10 @@ def measure(args):
     if nodes < 2:
         raise ValueError("The transport benchmark needs at least two ranks")
     result = {"transport": "Gloo TCP", "ranks": nodes, "warmup": args.warmup,
-              "repeats": args.repeats, "sizes": {}}
+              "repeats": args.repeats, "straggler_ms": args.straggler_ms, "sizes": {}}
     tag = 1
-    for variant, dimension in UPDATE_SIZES.items():
+    for variant in args.sizes:
+        dimension = UPDATE_SIZES[variant]
         generator = torch.Generator().manual_seed(42)
         updates = torch.randn(nodes, dimension, generator=generator)
         expected = updates.mean(dim=0)
@@ -32,6 +34,8 @@ def measure(args):
             for mode in modes:
                 dist.barrier()
                 start = perf_counter()
+                if rank == nodes - 1 and args.straggler_ms:
+                    sleep(args.straggler_ms / 1000)
                 output, sent = aggregate_update(updates[rank].clone(), mode, rank, nodes, tag)
                 elapsed = perf_counter() - start
                 tag += 1
@@ -42,7 +46,10 @@ def measure(args):
                 if step == 0:
                     aggregate_bytes = torch.tensor(sent, dtype=torch.int64)
                     dist.all_reduce(aggregate_bytes)
-                    payloads[mode] = aggregate_bytes.item()
+                    busiest = torch.tensor(sent, dtype=torch.int64)
+                    dist.all_reduce(busiest, op=dist.ReduceOp.MAX)
+                    payloads[mode] = {"sent_payload_bytes_per_round": aggregate_bytes.item(),
+                                      "busiest_rank_payload_bytes_per_round": busiest.item()}
                 if step >= args.warmup:
                     latency[mode].append(timing.item() * 1000)
         sizes = {"fp32_parameters": dimension}
@@ -51,7 +58,7 @@ def measure(args):
             sizes[mode] = {
                 "median_max_ms": timings.quantile(0.5).item(),
                 "p95_max_ms": timings.quantile(0.95).item(),
-                "sent_payload_bytes_per_round": payloads[mode],
+                **payloads[mode],
             }
         result["sizes"][variant] = sizes
     if rank == 0:
@@ -67,9 +74,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=60)
+    parser.add_argument("--sizes", nargs="+", choices=UPDATE_SIZES, default=list(UPDATE_SIZES))
+    parser.add_argument("--straggler-ms", type=float, default=0,
+                        help="Delay the last rank before aggregation by this many milliseconds.")
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 2:
         parser.error("Use nonnegative warmup and at least two repetitions")
+    if not math.isfinite(args.straggler_ms) or args.straggler_ms < 0:
+        parser.error("Use a finite nonnegative straggler delay")
     torch.set_num_threads(1)
     dist.init_process_group("gloo", timeout=timedelta(minutes=3))
     try:

@@ -1,4 +1,4 @@
-"""Fit and share a Banking77 intent head using public calibration data."""
+"""Fit and share an intent head using public calibration data."""
 
 import argparse
 import hashlib
@@ -58,7 +58,7 @@ def initialize_public_head(model, data, directory, max_length, *, freeze=False):
 def calibrate(args, device):
     torch.manual_seed(args.seed)
     data = load_public_calibration(args.data_dir, args.max_length)
-    model = build_model("banking77", data, device)
+    model = build_model("intent", data, device)
     model.requires_grad_(False)
     weight = head_weight(model).requires_grad_(True)
     model.eval()

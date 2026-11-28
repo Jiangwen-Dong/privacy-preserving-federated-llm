@@ -64,6 +64,8 @@ def logits(model, ids, mask, device):
 def train_round(model, params, train, args, device, sampler, noise_rng, privacy, *, clip_only=False):
     model.train()
     optimizer = torch.optim.AdamW(params, lr=args.lr)
+    count_clipping = clip_only and privacy is None
+    clipped_examples = torch.zeros((), dtype=torch.int32, device=device) if count_clipping else None
 
     for _ in range(args.local_steps):
         indices = sampler.sample(range(len(train)), args.batch_size)
@@ -80,7 +82,9 @@ def train_round(model, params, train, args, device, sampler, noise_rng, privacy,
                 F.cross_entropy(logits(model, ids, mask, device), label.to(device)).backward()
                 for param in params:
                     param.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
-                torch.nn.utils.clip_grad_norm_(params, clip)
+                norm = torch.nn.utils.clip_grad_norm_(params, clip)
+                if clipped_examples is not None:
+                    clipped_examples.add_(norm > clip)
                 for total, param in zip(sums, params, strict=True):
                     total.add_(param.grad)
 
@@ -95,10 +99,13 @@ def train_round(model, params, train, args, device, sampler, noise_rng, privacy,
         optimizer.step()
         if privacy is not None:
             privacy.steps += 1
+    if clipped_examples is not None:
+        return {"clipped_examples": clipped_examples.item(),
+                "processed_examples": args.local_steps * args.batch_size}
 
 
 @torch.no_grad()
-def evaluate(model, test, num_labels, device, batch_size, limit, seed):
+def confusion_matrix(model, test, num_labels, device, batch_size, limit, seed):
     model.eval()
     indices = torch.arange(len(test))
     if limit is not None and limit < len(test):
@@ -110,4 +117,8 @@ def evaluate(model, test, num_labels, device, batch_size, limit, seed):
         confusion += torch.bincount(
             target * num_labels + predicted, minlength=num_labels**2
         ).view_as(confusion)
-    return classification_scores(confusion)
+    return confusion
+
+
+def evaluate(model, test, num_labels, device, batch_size, limit, seed):
+    return classification_scores(confusion_matrix(model, test, num_labels, device, batch_size, limit, seed))
