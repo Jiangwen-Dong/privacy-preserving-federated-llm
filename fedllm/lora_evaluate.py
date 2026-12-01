@@ -44,6 +44,31 @@ def mean_tensors(checkpoints):
     }
 
 
+def mean_effective_tensors(checkpoints):
+    """Average LoRA products at equal weight and return factors at the original rank."""
+    averaged = mean_tensors(checkpoints)
+    error_squared = 0.0
+    norm_squared = 0.0
+    for a_key, weight in averaged.items():
+        if not a_key.endswith(".lora_A.weight"):
+            continue
+        b_key = a_key.replace(".lora_A.weight", ".lora_B.weight")
+        rank = weight.shape[0]
+        stacked_b = torch.cat([state[b_key].double() for state in checkpoints], dim=1)
+        stacked_at = torch.cat([state[a_key].double().T for state in checkpoints], dim=1)
+        # Work in the small span of the adapter factors instead of forming a dense update.
+        q_b, r_b = torch.linalg.qr(stacked_b)
+        q_a, r_a = torch.linalg.qr(stacked_at)
+        u, singular, vh = torch.linalg.svd((r_b @ r_a.T) / len(checkpoints), full_matrices=False)
+        root = singular[:rank].sqrt()
+        averaged[b_key] = ((q_b @ u[:, :rank]) * root).to(weight.dtype).contiguous()
+        averaged[a_key] = (root[:, None] * (vh[:rank] @ q_a.T)).to(weight.dtype).contiguous()
+        error_squared += singular[rank:].square().sum().item()
+        norm_squared += singular.square().sum().item()
+    relative_error = math.sqrt(error_squared / norm_squared) if norm_squared else 0.0
+    return averaged, relative_error
+
+
 def site_macro_f1(confusion, label_counts):
     support = confusion.sum(dim=1)
     if label_counts.shape != support.shape or (label_counts < 0).any() or label_counts.sum() <= 0:
@@ -110,11 +135,18 @@ def evaluate_run(args):
 
     result = {"mode": config["mode"], "split": split, "privacy": privacy,
               "seed": config["seed"], "partition_seed": config["partition_seed"]}
+    if getattr(args, "score_public_head", False):
+        result["public_head"] = score({key: weight.cpu().clone() for key, weight in reference.items()},
+                                      range(len(paths)))
     check_logged_scores = (split == config["eval_split"] and config["eval_limit"] is None
                            and args.device == config["device"])
     if config["mode"] == "local":
         scores = [score(weights, [rank]) for rank, weights in enumerate(checkpoints)]
         result.update(clients=scores, one_time_average=score(mean_tensors(checkpoints), range(len(paths))))
+        if getattr(args, "effective_average", False):
+            tensors, relative_error = mean_effective_tensors(checkpoints)
+            result["one_time_effective_average"] = score(tensors, range(len(paths)))
+            result["effective_average_relative_error"] = relative_error
     else:
         maximum_difference = 0.0
         for peer in checkpoints[1:]:
@@ -146,6 +178,10 @@ def main():
     parser.add_argument("--public-head", type=Path, required=True)
     parser.add_argument("--partition-audit", type=Path, help="Public split hashes and site label histograms.")
     parser.add_argument("--split", choices=("validation", "test"))
+    parser.add_argument("--effective-average", action="store_true",
+                        help="Also score an equal-weight effective LoRA mean compressed to the original rank.")
+    parser.add_argument("--score-public-head", action="store_true",
+                        help="Also score the public initialization before installing any trained adapter.")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
     print(json.dumps(evaluate_run(args), indent=2))

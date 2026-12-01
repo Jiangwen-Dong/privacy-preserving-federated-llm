@@ -6,7 +6,9 @@ import torch
 from peft import get_peft_model_state_dict
 
 from fedllm.data import synthetic_data
-from fedllm.lora_evaluate import checkpoint_tensors, install_tensors, mean_tensors, site_macro_f1
+from fedllm.lora_evaluate import (
+    checkpoint_tensors, install_tensors, mean_effective_tensors, mean_tensors, site_macro_f1,
+)
 from fedllm.model import build_model
 
 
@@ -35,6 +37,22 @@ class LoraEvaluateTests(unittest.TestCase):
         confusion = torch.tensor([[8, 2], [4, 6]])
         observed = site_macro_f1(confusion, torch.tensor([6, 2]))
         self.assertAlmostEqual(observed, (9.6 / 11.6 + 2.4 / 4.4) / 2)
+
+    def test_effective_mean_matches_dense_rank_projection_and_averages_head(self):
+        generator = torch.Generator().manual_seed(15)
+        a = "proj.lora_A.weight"
+        b = "proj.lora_B.weight"
+        checkpoints = [
+            {a: torch.randn(2, 5, generator=generator), b: torch.randn(4, 2, generator=generator),
+             "score.weight": torch.full((3, 4), float(i))}
+            for i in range(3)
+        ]
+        mean = torch.stack([state[b] @ state[a] for state in checkpoints]).mean(dim=0)
+        u, singular, vh = torch.linalg.svd(mean, full_matrices=False)
+        averaged, error = mean_effective_tensors(checkpoints)
+        torch.testing.assert_close(averaged[b] @ averaged[a], (u[:, :2] * singular[:2]) @ vh[:2])
+        torch.testing.assert_close(averaged["score.weight"], torch.ones(3, 4))
+        self.assertAlmostEqual(error, (singular[2:].norm() / singular.norm()).item(), places=6)
 
 
 if __name__ == "__main__":
