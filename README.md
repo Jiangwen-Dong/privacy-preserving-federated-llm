@@ -1,22 +1,93 @@
 # Privacy-preserving federated LLM fine-tuning
 
-This prototype implements the first milestone in [the proposal](proposal.md). Three processes emulate institutions, each reading its own label-skewed training partition and the shared public holdout. The same training loop runs independent fine-tuning, server-based FedAvg, and peer-to-peer ring averaging.
+This project studies whether companies can improve an intent classifier by training together while keeping their records on their own systems. It uses [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) with a frozen backbone, rank-8 LoRA adapters, and a trainable intent head. [Banking77](https://huggingface.co/datasets/PolyAI/banking77) and [CLINC150](https://aclanthology.org/D19-1131/) are public benchmarks. The current results cover intent classification.
 
-The [DP utility study plan](docs/dp-utility-plan.md) records the validation split, screening recipes, and criteria for the next three-client comparison.
+## Project status
 
-## Benchmark choices
+The locked Banking77 and CLINC150 comparisons both support one-time averaging as the utility reference for the fixed recipe. Ring remains the decentralised transport under evaluation. The CLINC150 study verified 36 DP ledgers across the primary and tighter budgets. Its next utility experiment measures whether a smaller trainable adapter can recover accuracy at the same privacy budget. The next deployment milestone is a three-host public-data test.
 
-| Component | Choice |
+The repository tracks source, tests, configuration and this README. Research notes under `docs/`, the project proposal, data and experiment artifacts are stored in the local workspace or on the research server.
+
+## Three companies as local training nodes
+
+Imagine three fictional companies that want to classify support tickets using the same intent labels. Each node starts from the same model and a head calibrated with public examples. The companies below illustrate how the public Banking77 benchmark was partitioned. The counts are measured from seed 42 after reserving the public calibration and validation sets.
+
+| Company | Rank and local file | Training records | Examples of frequent intents |
+| --- | --- | ---: | --- |
+| A, a retail bank | 0 · `node-0/train.jsonl` | 2,921 | Reverted top-ups (125), card arrival (124) |
+| B, a card issuer | 1 · `node-1/train.jsonl` | 3,044 | Card payment fees (159), extra charges on statements (140) |
+| C, a digital bank | 2 · `node-2/train.jsonl` | 2,487 | Incorrect cash withdrawal amounts (147), refund requests (134) |
+
+The three training shards are disjoint. Their pairwise label-distribution distances are 0.659 (A–B), 0.650 (A–C), and 0.689 (B–C), measured as half the sum of the absolute differences in intent proportions. A distance of 0 means identical proportions and 1 means disjoint label support.
+
+In a ring round, all three nodes train on their own records at the same time. Each clips per-record gradients and adds noise locally. The nodes forward the resulting adapter updates around **A → B → C → A**, and each computes its own copy of the equal-weight mean before the next round. A rendezvous host coordinates startup. The ring uses peers for model aggregation and exposes each individual **noisy** update to all peers. Training records stay in their assigned local directory.
+
+| Comparison | What the companies do |
 | --- | --- |
-| Model | [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct), Apache 2.0. Each node trains rank-8 LoRA adapters on the query and value projections and a 77-class intent head. The backbone is frozen and uses BF16 on CUDA. |
-| Data | [PolyAI Banking77](https://huggingface.co/datasets/PolyAI/banking77), CC BY 4.0. Remove normalized duplicate training inputs and train/test overlaps before label-wise Dirichlet partitioning (α = 0.5). Evaluate every node on the unchanged official test split. |
-| Framework | [FlowerTune LLM](https://github.com/flwrlabs/flower/tree/main/examples/flowertune-llm) informs the PEFT workflow. The code directly uses [Flower Datasets partitioning](https://flower.ai/docs/datasets/ref-api/flwr_datasets.partitioner.DirichletPartitioner.html) and [Flower's FedAvg reducer](https://github.com/flwrlabs/flower/blob/v1.23.0/framework/py/flwr/server/strategy/aggregate.py). Both communication baselines use PyTorch Gloo so the comparison focuses on aggregation topology. |
+| Independent local DP | Each company trains and keeps its own adapter. |
+| One-time averaging | Combine the final local DP adapters once. This is the reference for whether repeated communication pays off. |
+| Central DP | Each company sends its noisy update to rank 0 every round. Rank 0 computes and returns the equal-weight mean. |
+| Ring DP | Peers exchange noisy updates and apply the same mean every round. |
 
-Banking77 provides an objective intent-classification metric and short input sequences for a first run on 24 GB GPUs. The model and dataset Hub revisions are pinned in `fedllm/data.py`. The benchmark measures English banking intent classification, a fixed-label task.
+The centralized baseline uses Flower's reducer with equal institution weights. The original FedAvg formulation uses example-count weights. Both implementations here use PyTorch Gloo. [FedAvg paper](https://proceedings.mlr.press/v54/mcmahan17a.html)
 
-## Install
+## Current evidence
 
-Use Python 3.11 or 3.12. On the GPU machine, install a [CUDA-enabled PyTorch build](https://pytorch.org/get-started/locally/) compatible with the installed NVIDIA driver, then install the project into the same environment.
+**Banking77 locked test.** Three client partitions and three repeats per partition produced 27 verified DP training runs. The test has 3,080 examples. All private arms used a maximum per-run ε of about 1.990 at δ = 10⁻⁵. The one-time baseline averaged the factors from existing local checkpoints.
+
+| Method | Macro-F1 | Accuracy | Mean worst-site macro-F1 |
+| --- | ---: | ---: | ---: |
+| Independent local DP | 0.5635 | 56.31% | 0.4779 |
+| One-time averaging | **0.5654** | 56.52% | 0.4760 |
+| Central DP | 0.5653 | **56.53%** | 0.4750 |
+| Ring DP | 0.5645 | 56.42% | 0.4736 |
+
+Ring minus one-time averaging was **−0.094 macro-F1 points**, with a bootstrap 95% interval of **[−0.208, +0.016] points** over partitions and repeats. The upper bound is below the **+0.50-point** margin set for a worthwhile benefit from repeated communication.
+
+**CLINC150 locked test.** Three client partitions and three repeats per partition produced 27 verified DP training runs across local, central, and ring. The test has 4,500 examples across 150 intents. The main comparison used maximum per-run ε ≤ 2 at δ = 10⁻⁵. Both one-time baselines reuse the local DP checkpoints.
+
+| Method | Macro-F1 | Accuracy | Mean worst-site macro-F1 |
+| --- | ---: | ---: | ---: |
+| Calibrated public head | 0.6319 | 62.89% | 0.5581 |
+| Independent local DP | 0.6342 | 63.19% | 0.5606 |
+| One-time factor average | 0.6349 | 63.26% | 0.5609 |
+| One-time effective average, rank 8 | 0.6348 | 63.26% | 0.5603 |
+| Central DP | 0.6348 | 63.24% | 0.5607 |
+| Ring DP | 0.6348 | 63.25% | 0.5608 |
+
+Ring minus the prespecified one-time effective average was **−0.002 macro-F1 points**, with a paired 95% interval of **[−0.151, +0.112]**. The interval stays below the +0.50-point threshold for advancing repeated communication on utility grounds. On the reference partition, adding noise at ε ≈ 2 cost 8.40 macro-F1 points relative to clipping alone. Tightening the budget to ε ≈ 1 cost a further 0.24 points for ring. All 36 DP ledgers passed recomputation.
+
+**Transport.** Both aggregators matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The current forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. These timings describe the single-host setup.
+
+## Evaluation metrics and gates
+
+| Measure | Reporting rule |
+| --- | --- |
+| Task utility | Primary metric is macro-F1 on the shared holdout, computed as the unweighted mean of intent-level F1 scores. Also report accuracy. A change from 0.6500 to 0.6550 is +0.50 macro-F1 points. |
+| Per-site utility | Report each site's score and the worst-site macro-F1. The public simulation estimates site-specific scores by reweighting the shared confusion matrix by each site's intent frequencies. With partner data, evaluate site-local holdouts under a common label and metric definition. |
+| Privacy | Report each client's verified ε and the maximum at a common δ. Use maximum ε ≤ 2 at δ = 10⁻⁵ for the main record-level comparison. Public research sweeps use caps of 1, 2, and 4 with the same δ. |
+| Systems | Report total and busiest-rank update bytes, median and p95 round time, end-to-end training time, and peak GPU memory. Identify the hosts and network setup used for each measurement. Report tensor payload bytes separately from wire traffic. |
+| Uncertainty | Report the individual repeats and partitions, mean and standard deviation, and a 95% interval for the method difference. Resample partitions and repetitions within partitions for the cross-partition estimate. Distinct sharding seeds on one public corpus measure sensitivity to partitions of that corpus. |
+
+| Gate | Pass criterion |
+| --- | --- |
+| Data and setup | Audit disjoint training shards and public splits, verify the model and dataset revisions and initialization, and document label skew. Freeze the holdout, evaluation rules, baselines, and training budget before test scoring. |
+| Run validity | All ranks complete the planned steps. The ledger recomputes under the chosen ε cap. On identical input updates, central and ring match a direct mean. Each saved checkpoint reloads and reproduces its rank's logged validation score. Check shared peer tensors against rank 0 before scoring its checkpoint. |
+| Fair comparison | Match client data, model initialization, client weights, training work, and privacy target. Publish equal validation search budgets when tuning methods separately. Reserve the test until recipe selection is finished. |
+| Repeated federation | Advance for utility if the mean gain over the strongest prespecified one-time baseline is at least **+0.50 macro-F1 points**, the 95% interval supports a positive gain, and per-site results support the choice. When the upper bound is below +0.50 points, keep one-time averaging as the utility reference. Report the remaining cases as inconclusive for this decision. |
+| Confidential pilot | Agree with partners on the protected unit, cumulative release budget, and acceptable global and worst-site utility. Verify file isolation and authenticated transport on separate hosts, audit the noise implementation and observable outputs, and test interrupted rounds and retry accounting. |
+
+The direct-mean unit check uses relative tolerance `1e-6` and absolute tolerance `1e-7`. For trained checkpoints, the public evaluator checks peer tensors with relative tolerance `1e-5` and absolute tolerance `1e-6`, checks that saved tensors reload exactly, and compares validation scores with the logs of their originating ranks.
+
+### Scope of the privacy claim
+
+The research accountant covers replacing one training record in one fixed, disjoint shard, assuming the originating site runs the mechanism correctly. Each site samples fixed-size batches without replacement, clips each record's gradient to norm `C`, and adds Gaussian noise with standard deviation `2 × C × noise_multiplier` to the clipped sum. The accountant composes local steps. Under the stated record and transcript assumptions, the maximum per-site ε bounds the federation for one run. [Subsampled Rényi DP](https://proceedings.mlr.press/v89/wang19b.html)
+
+A repeat training run on the same confidential records contributes to the cumulative privacy budget. Customer-level protection needs a contribution model covering all of a person's records. In a single-host public-data test, each rank completed training in its own Linux namespace and attempts to read the other shards failed. Confidential deployment needs the separate-host gate above. Aggregate-only visibility requires a secure aggregation design with explicit collusion and participation assumptions. [NIST guidance on evaluating DP guarantees](https://csrc.nist.gov/pubs/sp/800/226/final)
+
+## Run the examples
+
+Install with Python 3.11 or 3.12. For GPU work, use a [CUDA-enabled PyTorch build](https://pytorch.org/get-started/locally/) compatible with the host's driver.
 
 ```bash
 python3.12 -m venv .venv
@@ -24,77 +95,87 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-## Verify the three-node run
+### Three nodes on one CPU host
 
-The CPU smoke run uses generated examples and a tiny Qwen configuration. It exercises PEFT, private local training, and peer-to-peer aggregation without downloading data or model weights.
+This example runs the full ring protocol with a tiny Qwen configuration and generated data. The data and model weights are generated locally.
 
 ```bash
-torchrun --standalone --nproc-per-node=3 -m fedllm \
-  --task synthetic --device cpu --rounds 2 --local-steps 2 --batch-size 4 \
-  --run-dir runs/cpu-smoke
-torchrun --standalone --nproc-per-node=3 tests/check_aggregation.py
-python -m unittest discover -s tests
-python -m fedllm.verify runs/cpu-smoke
+smoke_dir="$(mktemp -d)"
+port="${MASTER_PORT:-29500}"
+# Use lo on Linux and lo0 on macOS. Choose a free local port if needed.
+export GLOO_SOCKET_IFNAME=lo
+
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 python -m torch.distributed.run \
+  --nproc-per-node=3 --master-addr=127.0.0.1 --master-port="$port" \
+  -m fedllm --task synthetic --mode ring --device cpu \
+  --rounds 2 --local-steps 2 --batch-size 4 --max-epsilon 2 --delta 1e-5 \
+  --local-timing --run-dir "$smoke_dir/run"
+python -m fedllm.verify "$smoke_dir/run"
+
+OMP_NUM_THREADS=1 python -m torch.distributed.run \
+  --nproc-per-node=3 --master-addr=127.0.0.1 --master-port="$port" \
+  tests/check_aggregation.py
+python -m unittest discover -s tests -q
 ```
 
-The aggregation check compares ring and Flower FedAvg against a direct tensor mean, including the payload-byte counts. Training ranks also compare configuration and initial adapter fingerprints before starting, and tag every model message with its round. If the local hostname cannot be resolved on macOS, set `GLOO_SOCKET_IFNAME=lo0` for these single-machine runs.
+The ring smoke completes four private steps per node and should verify at ε ≈ 1.974 with the example's δ.
 
-## Prepare Banking77 once
+### Matched comparison with public Banking77 shards
 
-```bash
-python -m fedllm.prepare --nodes 3 --output runs/banking77-data
-```
-
-The preparation command downloads the public benchmark and writes `node-N/train.jsonl` for each rank plus a `public/` directory with labels, provenance, and the test split. The default split has training shard sizes 3,424, 3,617, and 2,951 after removing seven train/test overlaps and four duplicate training inputs. Training opens its assigned file and the public files only. For a multi-host experiment, give each host only its own `node-N` directory and a copy of the public directory. The preparation command is for simulating clients from an already public dataset.
-
-## Run on three RTX 3090s
-
-Choose three idle physical GPUs and set `CUDA_VISIBLE_DEVICES` to their UUIDs from `nvidia-smi -L`. The first training run downloads the pinned model. Start with two rounds to check device assignment, peak VRAM, and end-to-end completion.
+Run preparation once on the public source. Choose three idle GPU UUIDs using `nvidia-smi -L` and set `CUDA_VISIBLE_DEVICES` to the comma-separated list. On the shared research server, exclude physical GPU 3. The first GPU run downloads the pinned model.
 
 ```bash
-torchrun --standalone --nproc-per-node=3 -m fedllm \
-  --data-dir runs/banking77-data --rounds 2 --local-steps 2 --batch-size 4 --eval-limit 96 \
-  --run-dir runs/3090-smoke
-python -m fedllm.verify runs/3090-smoke
-```
+python -m fedllm.prepare --task banking77 --nodes 3 --seed 42 --partition-seed 42 \
+  --alpha 0.5 --calibration-per-label 10 --validation-per-label 10 \
+  --output runs/banking77-42
+python -m fedllm.partition_audit runs/banking77-42 > runs/banking77-audit.json
+python -m fedllm.public_head --data-dir runs/banking77-42 --output runs/banking77-head
 
-Run the four pilot comparisons with identical model initialization, partitions, and training step counts. The smoke run's `--eval-limit` picks a seeded subset. The commands below evaluate on the full test split.
+recipe=(--task banking77 --data-dir runs/banking77-42 --public-head runs/banking77-head
+        --eval-split validation --eval-batch-size 32 --seed 42 --rounds 4
+        --local-steps 3 --batch-size 128 --lr 0.0002 --clip 1
+        --noise-multiplier 1.21240234375 --delta 1e-5 --max-epsilon 2 --local-timing)
 
-```bash
-pilot=(--data-dir runs/banking77-data --rounds 4 --local-steps 12 \
-       --batch-size 32 --eval-batch-size 32 --lr 0.001)
 for mode in local central ring; do
-  torchrun --standalone --nproc-per-node=3 -m fedllm \
-    "${pilot[@]}" --mode "$mode" --max-epsilon 2 --run-dir "runs/${mode}-dp"
-  python -m fedllm.verify "runs/${mode}-dp"
+  python -m torch.distributed.run --standalone --nproc-per-node=3 \
+    -m fedllm "${recipe[@]}" --mode "$mode" --run-dir "runs/banking77-$mode"
+  python -m fedllm.verify "runs/banking77-$mode"
 done
-torchrun --standalone --nproc-per-node=3 -m fedllm \
-  "${pilot[@]}" --mode ring --no-dp --run-dir runs/ring-public-no-dp
+
+python -m fedllm.lora_evaluate --run-dir runs/banking77-local \
+  --data-dir runs/banking77-42 --public-head runs/banking77-head \
+  --partition-audit runs/banking77-audit.json --split validation
 ```
 
-Defaults are 10 rounds, 20 optimizer steps per round, 32 records per step, and 64 tokens per record. DP runs compute gradients one record at a time, which reduces peak memory and increases training time. Results live in each run's `node-N/metrics.json` and final PEFT checkpoint in `node-N/adapter/`. The report includes per-node accuracy and macro-F1 on the shared held-out set, their node means, training and aggregation times, per-node sent and received tensor payloads, peak allocated training VRAM, and each node's full-run ε at the chosen δ. Payload counts cover model updates. Rank zero also acts as the aggregator in the central baseline.
+Use fresh output directories for another run. The multiplier above applies to the stated partition and schedule. Recalibrate it when changing shard sizes, batch size, or step count. Each run saves `node-N/metrics.json` and `node-N/adapter/`. The local evaluator returns individual scores and the original one-time factor-average baseline. Add `--effective-average` to also score an equal-weight mean of effective LoRA updates compressed to the original rank. The evaluator uses the public holdout and saved adapters.
 
-For three machines with one GPU each, run the same experiment with `torchrun --nnodes=3 --nproc-per-node=1 --node-rank=<0,1,2> --master-addr=<rank-zero-host> --master-port=29500` on each machine. Use the same code, arguments, and package versions across hosts. Gloo peers require direct connectivity, and the benchmark assumes a trusted test network.
+### Locked CLINC150 confirmation
 
-### RTX 3090 pilot
+From the research GPU environment, run the matched matrix against the prepared CLINC150 study directory. It must contain the pinned publisher JSON, the three audited partitions, the calibrated public head, and the earlier public-control checkpoints. The runner checks the experiment settings, recomputes privacy ledgers, and replays validation before it scores the test.
 
-One run per arm used the pilot commands above and all 3,080 held-out examples. The pinned tokenizer fit 99.8% of prepared inputs within 64 tokens.
+```bash
+python -m fedllm.clinc_confirmation \
+  --source /path/to/clinc150-study --output runs/clinc150-confirmation --parallel 2
+```
 
-| Mode | Mean accuracy | Mean macro-F1 | Verified max ε at δ = 10⁻⁵ | Peak training allocation per GPU |
-| --- | ---: | ---: | ---: | ---: |
-| Independent LoRA with DP | 1.36% | 0.76% | 1.368 | 1.02 GiB |
-| Centralized FedAvg with DP | 0.91% | 0.67% | 1.368 | 1.03 GiB |
-| Ring averaging with DP | 1.01% | 0.66% | 1.368 | 1.03 GiB |
-| Ring averaging without DP, public data | 49.22% | 45.07% | — | 3.25 GiB |
+The source directory contains `clinc150-source.json`, prepared `clinc150-42/`, `clinc150-43/` and `clinc150-44/` partitions, the calibrated head under `clinc-pilot/public-head/`, and recorded controls under `clinc-pilot/` and `clinc-privacy-curve/`. With the recorded pilot artifacts, the default matrix includes eight matching prior DP runs. Use `--fresh` to retrain all DP arms. Both variants reuse the public-control checkpoints. Check `protocol.json`, `validation-summary.json` and `test-summary.json` in the output directory.
 
-The hardware and task are suitable for this intent-classification benchmark. The DP arms were near the 1.30% uniform-guess accuracy on the balanced holdout, so this pilot establishes protocol execution and privacy accounting. It left open whether private adaptation could reach useful task performance.
+### One site per host
 
-The follow-up studies evaluate [public calibration and private LoRA](docs/dp-utility-plan.md) and [private residual heads on frozen Qwen features](docs/residual-head-study.md).
+On an approved test network, stage the same public files and calibrated head at all sites. Give each host only its assigned `node-N/` folder in the prepared dataset directory. Set the local GPU and routable Gloo network interface on each host, replacing the loopback setting used in the CPU demo. Define the same `recipe` array above using host-local input paths, then run the following with a different `SITE_RANK` of 0, 1, or 2 at each company. Set `RENDEZVOUS_HOST` to rank 0's address, reachable from all sites.
 
-## Privacy scope
+```bash
+python -m torch.distributed.run --nnodes=3 --nproc-per-node=1 \
+  --node-rank="$SITE_RANK" --master-addr="$RENDEZVOUS_HOST" --master-port=29500 \
+  -m fedllm "${recipe[@]}" --mode ring --run-dir runs/site-ring
+```
 
-Each node starts from a fixed partition and samples a uniform batch without replacement at each optimizer step. With replace-one adjacency, the sensitivity of the sum of clipped per-record gradients is at most twice the clip norm. The code adds Gaussian noise with standard deviation `2 × clip × noise_multiplier` to that sum before dividing by batch size. [Google DP Accounting](https://github.com/google/differential-privacy/tree/main/python/dp_accounting) composes the sampled Gaussian events across all local steps and rounds. Node ε values can differ because partition sizes differ. Compare runs with the same partitions, step counts, noise multiplier, and δ.
+For the public simulation, collect the per-rank metric reports into one run directory to recompute the federation ledger. For a partner deployment, agree in advance which reports and artifacts may cross the site boundary. [PyTorch launcher documentation](https://docs.pytorch.org/docs/stable/elastic/run.html)
 
-The federation adjacency changes one record in one fixed, disjoint client's dataset. Conditional on past messages, updates from other clients depend on that record only through previously privatized outputs. Forwarding and averaging those outputs is post-processing. The federation bound is therefore the **maximum** of the per-client ε values at the common δ. Repeated releases from training on the same records across separate runs require their own sequential accounting. A person's records across several sites require a separate person-level privacy analysis.
+## Next research milestones
 
-`--max-epsilon` aborts before training if the scheduled steps exceed the requested bound. The verifier consumes only saved metrics, checks the completed step ledger and the claimed mechanism parameters, and recomputes per-client and federation ε. Its evidence covers the recorded accounting and the stated record-level model. The prototype uses public data and standard PyTorch noise generation. Applying the mechanism to confidential data requires validation of the finite-precision noise implementation and side channels, authenticated transport, and deployment controls that enforce client isolation.
+1. **Measure the effect of reducing the adapter rank.** Use the same CLINC150 validation split, model, initialization of the public head, training steps, and privacy budget to compare rank 4 with rank 8. Include a matched public clipping-only control for each rank.
+2. **Verify three-host collaboration in parallel.** Use approved separate hosts and public or synthetic data to measure file isolation, authenticated transport, bytes on the wire, and behaviour under delays, duplicate updates and interrupted rounds. Recompute cumulative spending for each externally visible release.
+3. **Establish scheduling baselines.** Replay fixed and compute-only policies on the same synthetic GPU, storage and network capacity traces before testing a joint policy.
+
+In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

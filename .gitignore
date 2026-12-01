@@ -1,4 +1,15 @@
 /.venv/
+/docs/
+/proposal.md
+/data/
+/datasets/
 /runs/
+/results/
+/outputs/
+/checkpoints/
+.DS_Store
+*.pdf
+*.docx
+*.pptx
 __pycache__/
 *.egg-info/
