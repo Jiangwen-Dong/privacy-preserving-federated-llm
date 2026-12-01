@@ -12,8 +12,10 @@ from transformers import (
 from .data import MODEL_ID, MODEL_REVISION
 from .metrics import classification_scores
 
+DEFAULT_LORA_RANK = 8
 
-def build_model(task, data, device):
+
+def build_model(task, data, device, *, lora_rank=DEFAULT_LORA_RANK):
     label_options = {
         "pad_token_id": data.pad_token_id,
         "id2label": dict(enumerate(data.label_names)),
@@ -44,8 +46,8 @@ def build_model(task, data, device):
         base,
         LoraConfig(
             task_type=TaskType.SEQ_CLS,
-            r=8,
-            lora_alpha=16,
+            r=lora_rank,
+            lora_alpha=2 * lora_rank,
             target_modules=["q_proj", "v_proj"],
             modules_to_save=["score"],
         ),

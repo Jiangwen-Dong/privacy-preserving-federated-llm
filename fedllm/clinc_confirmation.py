@@ -14,6 +14,7 @@ from statistics import fmean, stdev
 
 from .clipping_study import read_json, save_json
 from .data import MODEL_ID, MODEL_REVISION, benchmark_tokenizer, read_benchmark, read_records
+from .model import DEFAULT_LORA_RANK
 from .partition_audit import audit_partition
 from .prepare import CLINC150_SOURCE_SHA256, text_key
 from .residual_head import calibrate_noise
@@ -108,19 +109,22 @@ def study_cases(source, output, sigmas, fresh):
 
 
 def verify_score(case, score, reports, split, audit, head_sha):
+    rank = case.get("lora_rank", DEFAULT_LORA_RANK)
     for site, report in enumerate(reports):
         config = report["config"]
         expected = {**RECIPE, "task": "clinc150", "model": MODEL_ID, "model_revision": MODEL_REVISION,
                     "mode": case["mode"], "seed": case["seed"], "partition_seed": case["partition"],
                     "partition_alpha": 0.5, "node": site, "shard_id": site, "world_size": 3,
                     "train_examples": audit["shard_sizes"][site], "public_head_sha256": head_sha,
-                    "trainable_parameters": 675072, "freeze_intent_head": False, "eval_limit": None,
+                    "trainable_parameters": 134400 + 67584 * rank, "freeze_intent_head": False, "eval_limit": None,
                     "eval_split": "validation", "device": "cuda", "local_timing": True,
                     "no_dp": case["control"] is not None, "clip_only": case["control"] == "clipping"}
         if case["cap"] is not None:
             expected.update(max_epsilon=case["cap"], delta=DELTA, noise_multiplier=case["sigma"])
         mismatch = {key: (config.get(key), value) for key, value in expected.items()
                     if config.get(key) != value}
+        if config.get("lora_rank", DEFAULT_LORA_RANK) != rank:
+            mismatch["lora_rank"] = (config.get("lora_rank"), rank)
         if mismatch:
             raise ValueError(f"{case['name']}, site {site}: unmatched configuration {mismatch}")
     privacy = score["privacy"]
@@ -170,6 +174,7 @@ def score_case(case, split, args, head, audit, head_sha, card):
     return {"case": case, "scores": results, "privacy": score["privacy"],
             "max_peer_difference": score.get("max_peer_difference"),
             "effective_average_relative_error": score.get("effective_average_relative_error"),
+            "trainable_parameters": reports[0]["config"]["trainable_parameters"],
             "train_seconds": max(report["summary"]["total_train_s"] for report in reports),
             "peak_train_vram_bytes": max(report["summary"]["peak_train_vram_bytes"] for report in reports),
             "sent_payload_bytes": sum(row["sent_payload_bytes"] for report in reports for row in report["rounds"])}
@@ -213,7 +218,8 @@ def train_case(case, args, head, devices):
                     task="clinc150", mode=case["mode"], nodes=3, batch=RECIPE["batch_size"],
                     steps=RECIPE["local_steps"], lr=RECIPE["lr"], clip=RECIPE["clip"],
                     sigma=case["sigma"], cap=case["cap"], seed=case["seed"], devices=devices,
-                    public_head=head, local_timing=True)
+                    public_head=head, local_timing=True, lora_rank=case.get("lora_rank"),
+                    control={"clipping": "--clip-only", "ordinary": "--no-dp"}.get(case["control"]))
     save_json(args.output / f"{case['name']}.training.json", raw)
 
 

@@ -4,7 +4,7 @@ This project studies whether companies can improve an intent classifier by train
 
 ## Project status
 
-The locked Banking77 and CLINC150 comparisons both support one-time averaging as the utility reference for the fixed recipe. Ring remains the decentralised transport under evaluation. The CLINC150 study verified 36 DP ledgers across the primary and tighter budgets. Its next utility experiment measures whether a smaller trainable adapter can recover accuracy at the same privacy budget. The next deployment milestone is a three-host public-data test.
+The locked Banking77 and CLINC150 comparisons both support one-time averaging as the utility reference for the fixed recipe. Ring remains the decentralised transport under evaluation. The CLINC150 rank-4 validation pilot reduced ring payload by 40% and fell below the prespecified utility improvement threshold. The next deployment milestone is a three-host public-data test.
 
 The repository tracks source, tests, configuration and this README. Research notes under `docs/`, the project proposal, data and experiment artifacts are stored in the local workspace or on the research server.
 
@@ -56,6 +56,8 @@ Ring minus one-time averaging was **−0.094 macro-F1 points**, with a bootstrap
 | Ring DP | 0.6348 | 63.25% | 0.5608 |
 
 Ring minus the prespecified one-time effective average was **−0.002 macro-F1 points**, with a paired 95% interval of **[−0.151, +0.112]**. The interval stays below the +0.50-point threshold for advancing repeated communication on utility grounds. On the reference partition, adding noise at ε ≈ 2 cost 8.40 macro-F1 points relative to clipping alone. Tightening the budget to ε ≈ 1 cost a further 0.24 points for ring. All 36 DP ledgers passed recomputation.
+
+**CLINC150 rank pilot.** On partition 42 with three validation repeats, rank 4 improved the one-time effective mean by 0.12 macro-F1 points over rank 8, below the +0.50-point replication threshold. Ring DP moved by +0.01 points, and public clipping-only ring fell by 1.95 points. At the same verified ε ≈ 1.990 and δ = 10⁻⁵, the rank-4 ring carried 38,854,656 update bytes over four rounds, down from 64,806,912. These results cover one validation partition.
 
 **Transport.** Both aggregators matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The current forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. These timings describe the single-host setup.
 
@@ -160,6 +162,16 @@ python -m fedllm.clinc_confirmation \
 
 The source directory contains `clinc150-source.json`, prepared `clinc150-42/`, `clinc150-43/` and `clinc150-44/` partitions, the calibrated head under `clinc-pilot/public-head/`, and recorded controls under `clinc-pilot/` and `clinc-privacy-curve/`. With the recorded pilot artifacts, the default matrix includes eight matching prior DP runs. Use `--fresh` to retrain all DP arms. Both variants reuse the public-control checkpoints. Check `protocol.json`, `validation-summary.json` and `test-summary.json` in the output directory.
 
+### Rank comparison on CLINC150 validation
+
+Pass the same prepared study directory and the rank-8 confirmation output directory. The pilot matches local DP, ring DP and public clipping-only ring across three seeds on partition 42. It checks both one-time baselines and writes the per-seed differences and replication decision to `summary.json`.
+
+```bash
+python -m fedllm.rank_study \
+  --source /path/to/clinc150-study --reference runs/clinc150-confirmation \
+  --output runs/clinc150-rank-pilot --parallel 2
+```
+
 ### One site per host
 
 On an approved test network, stage the same public files and calibrated head at all sites. Give each host only its assigned `node-N/` folder in the prepared dataset directory. Set the local GPU and routable Gloo network interface on each host, replacing the loopback setting used in the CPU demo. Define the same `recipe` array above using host-local input paths, then run the following with a different `SITE_RANK` of 0, 1, or 2 at each company. Set `RENDEZVOUS_HOST` to rank 0's address, reachable from all sites.
@@ -172,10 +184,24 @@ python -m torch.distributed.run --nnodes=3 --nproc-per-node=1 \
 
 For the public simulation, collect the per-rank metric reports into one run directory to recompute the federation ledger. For a partner deployment, agree in advance which reports and artifacts may cross the site boundary. [PyTorch launcher documentation](https://docs.pytorch.org/docs/stable/elastic/run.html)
 
+### Synthetic coordination and scheduling checks
+
+Create `site-0/node-0.json`, `site-1/node-1.json` and `site-2/node-2.json` under `runs/site-fixtures/`. Each fixture contains `{"synthetic": true, "rank": N}` for its own rank `N`. The following commands run the three-rank Gloo probe on a local Linux test host and replay the two scheduling baselines.
+
+```bash
+CUDA_VISIBLE_DEVICES="" GLOO_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc-per-node=3 \
+  -m fedllm.site_preflight --site-root runs/site-fixtures \
+  --run-id local-synthetic --output runs/site-preflight
+python -m fedllm.schedule_replay --output runs/schedule-baselines/synthetic.json
+```
+
+The probe checks the fixture layout, direct mean, and scripted abort and duplicate handling. Its exposure ledger uses synthetic updates under a fixed example privacy mechanism. The scheduler reports job completion and capacity use on synthetic three-site traces. Cross-host authentication, filesystem permissions, and measured scheduling traces are separate deployment checks.
+
 ## Next research milestones
 
-1. **Measure the effect of reducing the adapter rank.** Use the same CLINC150 validation split, model, initialization of the public head, training steps, and privacy budget to compare rank 4 with rank 8. Include a matched public clipping-only control for each rank.
+1. **Test a classifier-only private update.** Freeze the backbone and adapter. On CLINC150 validation, compare the classifier-only update against the original LoRA recipe at matched privacy and retain a clipping-only control to measure the usable signal before noise.
 2. **Verify three-host collaboration in parallel.** Use approved separate hosts and public or synthetic data to measure file isolation, authenticated transport, bytes on the wire, and behaviour under delays, duplicate updates and interrupted rounds. Recompute cumulative spending for each externally visible release.
-3. **Establish scheduling baselines.** Replay fixed and compute-only policies on the same synthetic GPU, storage and network capacity traces before testing a joint policy.
+3. **Calibrate scheduling traces.** Keep fixed and compute-only ordering as baselines. Calibrate the GPU, storage and network capacity traces using approved three-host measurements before evaluating a joint policy.
 
 In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

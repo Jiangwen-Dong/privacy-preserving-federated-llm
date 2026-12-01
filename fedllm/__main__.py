@@ -22,7 +22,7 @@ from .data import (
     load_client_data,
     synthetic_data,
 )
-from .model import build_model, evaluate, train_round
+from .model import DEFAULT_LORA_RANK, build_model, evaluate, train_round
 from .privacy import PrivacyLedger
 from .public_head import initialize_public_head
 
@@ -53,6 +53,8 @@ def parse_args():
     parser.add_argument("--eval-limit", type=positive_int)
     parser.add_argument("--eval-split", choices=["validation", "test"], default="test")
     parser.add_argument("--max-length", type=positive_int, default=64)
+    parser.add_argument("--lora-rank", type=positive_int, default=DEFAULT_LORA_RANK,
+                        help="Trainable adapter rank. LoRA alpha is twice the rank.")
     parser.add_argument("--lr", type=positive_float, default=5e-4)
     parser.add_argument("--clip", type=positive_float, default=1.0)
     parser.add_argument(
@@ -151,7 +153,7 @@ def run(args, rank, nodes, device):
         noise_rng = torch.Generator(device=device)
         noise_rng.seed()
 
-    model = build_model(args.task, data, device)
+    model = build_model(args.task, data, device, lora_rank=args.lora_rank)
     public_head_sha256 = None
     if args.public_head is not None:
         public_head_sha256 = initialize_public_head(

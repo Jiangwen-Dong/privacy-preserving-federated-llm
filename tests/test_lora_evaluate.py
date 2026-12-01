@@ -10,6 +10,7 @@ from fedllm.lora_evaluate import (
     checkpoint_tensors, install_tensors, mean_effective_tensors, mean_tensors, site_macro_f1,
 )
 from fedllm.model import build_model
+from fedllm.public_head import head_weight
 
 
 class LoraEvaluateTests(unittest.TestCase):
@@ -37,6 +38,16 @@ class LoraEvaluateTests(unittest.TestCase):
         confusion = torch.tensor([[8, 2], [4, 6]])
         observed = site_macro_f1(confusion, torch.tensor([6, 2]))
         self.assertAlmostEqual(observed, (9.6 / 11.6 + 2.4 / 4.4) / 2)
+
+    def test_rank_setting_keeps_scale_and_classifier_shape(self):
+        device = torch.device("cpu")
+        data = synthetic_data(0, 42, 8)
+        reference = build_model("synthetic", data, device)
+        smaller = build_model("synthetic", data, device, lora_rank=4)
+        self.assertEqual(reference.peft_config["default"].lora_alpha, 16)
+        self.assertEqual(smaller.peft_config["default"].r, 4)
+        self.assertEqual(smaller.peft_config["default"].lora_alpha, 8)
+        self.assertEqual(head_weight(reference).shape, head_weight(smaller).shape)
 
     def test_effective_mean_matches_dense_rank_projection_and_averages_head(self):
         generator = torch.Generator().manual_seed(15)

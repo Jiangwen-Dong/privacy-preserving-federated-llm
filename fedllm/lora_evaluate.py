@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 
 from .data import BENCHMARKS, benchmark_tokenizer, encode_records, read_benchmark, read_records
 from .metrics import classification_scores
-from .model import build_model, confusion_matrix
+from .model import DEFAULT_LORA_RANK, build_model, confusion_matrix
 from .public_head import initialize_public_head
 from .verify import verify_run
 
@@ -111,7 +111,7 @@ def evaluate_run(args):
     torch.manual_seed(config["seed"])
     data = SimpleNamespace(label_names=benchmark["label_names"], pad_token_id=tokenizer.pad_token_id,
                            benchmark=benchmark)
-    model = build_model(task, data, device)
+    model = build_model(task, data, device, lora_rank=config.get("lora_rank", DEFAULT_LORA_RANK))
     head_digest = initialize_public_head(model, data, args.public_head, config["max_length"])
     if head_digest != config["public_head_sha256"]:
         raise ValueError("Run and public initialization differ")
