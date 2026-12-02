@@ -295,9 +295,32 @@ python -m fedllm.cfpb_context --data runs/cfpb --study runs/cfpb-dev \
   --context runs/cfpb-context --output runs/cfpb-context/june.json
 ```
 
+### Independent company cohort and scoring protocol
+
+The blinded inventory covers August 1, 2024 through July 31, 2026, the 24 complete months available after the July 2024 holdout. It uses the same three companies, exact product labels, narrative requirement and chronological deduplication by complaint ID or normalized template. The six April–June development splits reproduced their original checksums. Across 14 subsequent publisher archives, 81,454 structured records matched the companies and products. Of these, 39,013 had a narrative and 38,905 remained after deduplication. The July 2024 holdout remains sealed. [CFPB narrative archives](https://www.consumerfinance.gov/foia-requests/foia-electronic-reading-room/cfpb-consumer-complaint-database-narratives-archive/)
+
+| Company | Checking or savings | Credit card | Mortgage | Total | Days with eligible cases |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bank of America | 6,891 | 4,235 | 454 | 11,580 | 694 |
+| JPMorgan Chase | 8,815 | 5,803 | 513 | 15,131 | 687 |
+| Wells Fargo | 8,301 | 2,696 | 1,197 | 12,194 | 696 |
+
+There were 730 calendar days and 672 days with cases from every company. All three companies exceeded the planning count of 385 mortgage cases. JPMorgan had 772 matching structured records and zero public narratives from July 16–31, 2026. Keep the entire window for the primary analysis and repeat it through June 2026 as a coverage sensitivity check. The estimand is performance on published narratives for these three companies. [CFPB publication and coverage notes](https://www.consumerfinance.gov/data-research/consumer-complaints/)
+
+The primary comparison is the released classifier-only head minus the released rank-8 adapter, both trained and scored at 256 tokens. Require the lower 95% paired confidence bounds to exceed −0.50 macro-F1 points for pooled and worst-company utility at **both** fixed seeds, 42 and 43. Use the same calendar-block draws for all arms and companies, recomputing the worst company in each draw. The primary block length is seven days, with 14- and 28-day sensitivities. The June-based planning estimate is 501 comparable days for two endpoints within a seed and 619 days for a conservative 80% joint-power target across all four seed–endpoint checks. Actual precision depends on temporal dependence in model errors. As a secondary comparison, score the same classifier-only weights at 512 and at 256. Report mortgage recall by company and the matched public-head baseline.
+
+The frozen cohort digest is `30a50dd46717188243440575d7e9b9d8e06b24c5d54be53d89b1696d69a37386`. A separate SQLite pass reproduced all 6,570 daily company–product counts and the digest. The full local scoring protocol has SHA-256 `f045b66f7874606f81abb5a0ca2c7163e6a7b4231bbad9d8a5b7e5380bb6dbc3`. The commands below reproduce the inventory locally using the April–July 2024 reference ZIP and publisher ZIPs 7 through 20 with their original filenames. The inventory applies the historical cutoff by receipt date, verifies archive hashes and writes aggregate counts. The independent model scores are pending.
+
+```bash
+python -m fedllm.cfpb_inventory --reference-archive /path/to/CCDB_Export_6_April_2024_through_July_2024.zip \
+  --archives /path/to/publisher-zips --output company-inventory.json
+PYTHONPATH=. python tests/check_cfpb_inventory.py --reference-archive /path/to/CCDB_Export_6_April_2024_through_July_2024.zip \
+  --archives /path/to/publisher-zips --report company-inventory.json --monthly-csv monthly-company-products.csv
+```
+
 ## Next research milestones
 
-1. **Design the independent company evaluation.** Keep 256/256 as the reference and 256/512 as the inference-only candidate. Under a provisional 0.50-point noninferiority margin, June's paired variation projects roughly 501 independent calendar days for the 256-token classifier-only versus rank-8 comparison. A separate mortgage-recall precision target of ±5 points at 95% requires approximately 385 mortgage complaints per company under independent sampling. Inventory aggregate counts by month and company, check temporal dependence and freeze the protocol before scoring a future period. July remains sealed.
+1. **Run the frozen independent evaluation.** Verify the model release receipts and the ordered cohort digest before scoring. Report all four primary bounds, per-company mortgage recall, and time-window sensitivities. The existing independent local models have June summary scores only. A claim about the benefit of federation over local training on these later cases needs site-retained local checkpoints.
 2. **Rehearse on three approved hosts.** Verify site permissions, authenticated transport, journal reconciliation and checkpoint recovery on public or synthetic data. Measure wire bytes and round latency, then use them to calibrate scheduling traces.
 
 In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

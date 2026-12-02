@@ -26,33 +26,37 @@ def template_key(content):
     return hashlib.sha256(" ".join(re.findall(r"\w+", masked)).encode()).digest()
 
 
-def prepare_rows(rows, root, *, public_per_label=50, monitor_per_label=10):
-    # Keep the earliest eligible occurrence of a repeated narrative or redacted template.
-    candidates = []
+def eligible_candidates(rows, start, stop, *, external_before=None):
     for row in rows:
+        day = date.fromisoformat(row["Date received"])
+        if not start <= day < stop:
+            continue
+        company = row["Company"]
+        if company not in COMPANIES and (external_before is None or day >= external_before):
+            continue
         product, text = row["Product"], row["Consumer complaint narrative"].strip()
         if product not in PRODUCTS or not text:
             continue
-        day = date.fromisoformat(row["Date received"])
-        if not date(2024, 4, 1) <= day < date(2024, 8, 1):
-            continue
-        company = row["Company"]
-        if company not in COMPANIES and day.month > 5:
-            continue
-        candidates.append((day, int(row["Complaint ID"]), company, PRODUCTS.index(product), text))
+        yield day, int(row["Complaint ID"]), company, PRODUCTS.index(product), text
 
+
+def first_occurrences(candidates, seen_ids, seen_templates):
+    for day, row_id, company, label, content in sorted(candidates):
+        template = template_key(content)
+        if template in seen_templates or row_id in seen_ids:
+            continue
+        seen_ids.add(row_id)
+        seen_templates.add(template)
+        yield day, row_id, company, label, content, template
+
+
+def prepare_rows(rows, root, *, public_per_label=50, monitor_per_label=10):
+    candidates = list(eligible_candidates(rows, date(2024, 4, 1), date(2024, 8, 1), external_before=date(2024, 6, 1)))
     groups = {site: {split: [] for split in ("train", "validation", "test")} for site in range(len(COMPANIES))}
     validation_days = [[] for _ in COMPANIES]
     external = [[] for _ in PRODUCTS]
-    seen_text, seen_id = set(), set()
-    duplicates = 0
-    for day, row_id, company, label, content in sorted(candidates):
-        template = template_key(content)
-        if template in seen_text or row_id in seen_id:
-            duplicates += 1
-            continue
-        seen_text.add(template)
-        seen_id.add(row_id)
+    seen_ids = set()
+    for day, _, company, label, content, template in first_occurrences(candidates, seen_ids, set()):
         item = {"text": content, "label": label}
         if company in COMPANIES:
             split = "train" if day.month < 6 else "validation" if day.month == 6 else "test"
@@ -98,7 +102,7 @@ def prepare_rows(rows, root, *, public_per_label=50, monitor_per_label=10):
                  "partition_seed": 0, "partition_kind": "company_time", "shard_sizes": sizes,
                  "calibration_sha256": calibration_hash, "calibration_records": len(calibration),
                  "validation_sha256": monitor_hash, "public_monitor_records": len(monitor),
-                 "eligible_duplicates_dropped": duplicates, "audit_sha256": hashlib.sha256(
+                 "eligible_duplicates_dropped": len(candidates) - len(seen_ids), "audit_sha256": hashlib.sha256(
                      json.dumps(audit, sort_keys=True).encode()).hexdigest()}
     (root / "public/benchmark.json").write_text(json.dumps(benchmark, indent=2))
     (root / "audit.json").write_text(json.dumps(audit, indent=2))
