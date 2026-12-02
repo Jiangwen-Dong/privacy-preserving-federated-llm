@@ -96,11 +96,14 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
     print(f"{name} on physical GPUs {indices}", flush=True)
     log_path = root / f"{name}.log"
     with log_path.open("x", encoding="utf-8") as log:
+        started = time.perf_counter()
         process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        wall_seconds = time.perf_counter() - started
     if process.returncode:
         raise RuntimeError(f"{name} exited with {process.returncode}\n{log_path.read_text()[-5000:]}")
 
     result = collect_trial(root, name, indices)
+    result["process_wall_seconds"] = wall_seconds
     print(json.dumps(result), flush=True)
     return result
 

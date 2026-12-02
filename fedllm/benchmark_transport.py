@@ -13,6 +13,7 @@ import torch.distributed as dist
 from .aggregation import aggregate_update
 
 UPDATE_SIZES = {"logit-diagonal": 154, "pca128": 9856, "full-head": 68992, "warm-lora": 609664}
+CLINC150_UPDATE_SIZES = {"clinc150-head": 134400, "clinc150-rank8": 675072}
 
 
 def measure(args):
@@ -23,7 +24,7 @@ def measure(args):
               "repeats": args.repeats, "straggler_ms": args.straggler_ms, "sizes": {}}
     tag = 1
     for variant in args.sizes:
-        dimension = UPDATE_SIZES[variant]
+        dimension = (UPDATE_SIZES | CLINC150_UPDATE_SIZES)[variant]
         generator = torch.Generator().manual_seed(42)
         updates = torch.randn(nodes, dimension, generator=generator)
         expected = updates.mean(dim=0)
@@ -74,7 +75,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=60)
-    parser.add_argument("--sizes", nargs="+", choices=UPDATE_SIZES, default=list(UPDATE_SIZES))
+    parser.add_argument("--sizes", nargs="+", choices=UPDATE_SIZES | CLINC150_UPDATE_SIZES, default=list(UPDATE_SIZES))
     parser.add_argument("--straggler-ms", type=float, default=0,
                         help="Delay the last rank before aggregation by this many milliseconds.")
     args = parser.parse_args()

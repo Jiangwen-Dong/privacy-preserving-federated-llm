@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import sqlite3
 from datetime import timedelta
 from pathlib import Path
 from time import perf_counter
@@ -25,6 +26,7 @@ from .data import (
 from .model import DEFAULT_LORA_RANK, build_model, evaluate, train_round
 from .privacy import PrivacyLedger
 from .public_head import initialize_public_head
+from .release_journal import ACCOUNTANT_VERSION, ReleaseJournal
 
 
 def positive_int(value):
@@ -65,6 +67,10 @@ def parse_args():
     )
     parser.add_argument("--delta", type=positive_float, default=1e-5)
     parser.add_argument("--max-epsilon", type=positive_float, help="Abort before training if any rank exceeds this budget.")
+    parser.add_argument("--release-journal", help="Site-local root for persistent DP update reservations.")
+    parser.add_argument("--release-run-id", help="Fresh run ID shared by the participating sites.")
+    parser.add_argument("--release-max-epsilon", type=positive_float, help="Cumulative site cap for the journal.")
+    parser.add_argument("--init-release-journal", action="store_true", help="Enroll a new site journal once.")
     privacy_mode = parser.add_mutually_exclusive_group()
     privacy_mode.add_argument("--no-dp", action="store_true")
     privacy_mode.add_argument("--clip-only", action="store_true",
@@ -105,6 +111,14 @@ def parse_args():
     args.no_dp = args.no_dp or args.clip_only
     if args.no_dp and args.max_epsilon is not None:
         parser.error("--max-epsilon requires DP")
+    release_settings = (args.release_journal, args.release_run_id, args.release_max_epsilon)
+    if any(release_settings) or args.init_release_journal:
+        if not all(release_settings) or not args.release_run_id.strip():
+            parser.error("Release accounting requires a journal, run ID and cumulative epsilon cap")
+        if args.no_dp or args.mode == "local":
+            parser.error("Release accounting requires DP federation")
+        if args.task in BENCHMARKS and args.partition_audit is None:
+            parser.error("Release accounting for a benchmark requires a pinned partition audit")
     return args
 
 
@@ -119,19 +133,36 @@ def load_parameters(parameters, vector):
 
 @torch.no_grad()
 def check_federation(args, data, model, public_head_sha256, partition_audit):
-    paths = {"data_dir", "run_dir", "public_head", "partition_audit"}
+    paths = {"data_dir", "run_dir", "public_head", "partition_audit", "release_journal", "init_release_journal"}
     shared_args = {key: value for key, value in vars(args).items() if key not in paths}
     payload = {
         "args": shared_args, "benchmark": data.benchmark, "model_revision": MODEL_REVISION,
         "public_head_sha256": public_head_sha256,
         "partition_audit": partition_audit,
     }
+    if getattr(args, "release_journal", None) is not None:
+        payload["release_accountant_version"] = ACCOUNTANT_VERSION
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
     for name, parameter in model.named_parameters():
         if parameter.requires_grad:
             digest.update(f"{name}:{tuple(parameter.shape)}".encode())
             digest.update(parameter.detach().cpu().contiguous().numpy().tobytes())
     require_same_fingerprint(digest.digest())
+
+
+def reserve_round_update(journal, run_id, round_no, steps, update):
+    error = None
+    try:
+        if not journal.reserve(run_id, round_no, steps, memoryview(update.numpy())):
+            raise ValueError("Release already reserved. Automatic resend is disabled")
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        error = exc
+    ready = torch.tensor(int(error is None))
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+    if not ready.item():
+        if error is not None:
+            raise error
+        raise ValueError("A peer could not reserve its privacy budget")
 
 
 def run(args, rank, nodes, device):
@@ -176,6 +207,14 @@ def run(args, rank, nodes, device):
     parameters = [param for param in model.parameters() if param.requires_grad]
     if nodes > 1:
         check_federation(args, data, model, public_head_sha256, partition_audit)
+    journal = None
+    if args.release_journal is not None:
+        data_identity = (partition_audit["shard_sha256"][shard] if partition_audit is not None
+                         else {"seed": args.seed, "max_length": args.max_length})
+        journal = ReleaseJournal(Path(args.release_journal) / f"node-{rank}.sqlite3",
+                                 {"task": args.task, "site_rank": rank, "world_size": nodes, "data": data_identity},
+                                 privacy, args.release_max_epsilon, initialize=args.init_release_journal)
+        journal.begin_run(args.release_run_id)
     output = None
     if args.run_dir:
         output = Path(args.run_dir) / f"node-{rank}"
@@ -228,6 +267,8 @@ def run(args, rank, nodes, device):
         payload_bytes = 0
         if args.mode != "local":
             update = (parameters_to_vector(parameters).detach() - start_vector).cpu()
+            if journal is not None:
+                reserve_round_update(journal, args.release_run_id, round_no, privacy.steps, update)
             average, payload_bytes = aggregate_update(update, args.mode, rank, nodes, round_no)
             load_parameters(parameters, start_vector + average.to(device))
             if device.type == "cuda":

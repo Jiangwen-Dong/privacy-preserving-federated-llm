@@ -4,7 +4,7 @@ This project studies whether companies can improve an intent classifier by train
 
 ## Project status
 
-The locked Banking77 and CLINC150 comparisons support one-time averaging as the utility reference for the fixed recipe. The CLINC150 classifier-only pilot cut ring tensor payload by 80% and fell below the utility improvement gate. The next deployment work is a synthetic test of persistent privacy accounting on the training send path, followed by a public-data rehearsal on three approved hosts.
+The locked Banking77 and CLINC150 comparisons support rank-8 one-time averaging as the current utility reference. Classifier-only averaging passed a second-partition efficiency screen and remains a candidate for independent confirmation. Persistent update accounting has passed single-host synthetic fault tests. The next deployment milestone is a public-data rehearsal on three approved hosts.
 
 The repository tracks source, tests, configuration and this README. Research notes under `docs/`, the project proposal, data and experiment artifacts are stored in the local workspace or on the research server.
 
@@ -60,6 +60,8 @@ Ring minus the prespecified one-time effective average was **−0.002 macro-F1 p
 **CLINC150 rank pilot.** On partition 42 with three validation repeats, rank 4 improved the one-time effective mean by 0.12 macro-F1 points over rank 8, below the +0.50-point replication threshold. Ring DP moved by +0.01 points, and public clipping-only ring fell by 1.95 points. At the same verified ε ≈ 1.990 and δ = 10⁻⁵, the rank-4 ring carried 38,854,656 update bytes over four rounds, down from 64,806,912. These results cover one validation partition.
 
 **CLINC150 classifier-only pilot.** On the same validation partition and three repeats at ε ≈ 1.990, one-time classifier averaging scored 0.64870 macro-F1. The rank-8 effective average scored 0.64882 and the public initialization scored 0.64509. The classifier-only one-time change was −0.012 macro-F1 points, with a mean worst-site change of −0.015 points. Ring payload fell from 64,806,912 to 12,902,400 bytes. Public clipping-only ring fell by 5.10 macro-F1 points, and DP ring fell by 0.18 points. The result motivates a separate efficiency evaluation.
+
+**CLINC150 second-partition efficiency screen.** On partition 43, three paired validation repeats at ε ≈ 1.990 yielded one-time macro-F1 of 0.64873 for classifier-only and 0.64938 for rank 8. The mean differences were −0.065 macro-F1 points and −0.042 worst-site points. All pairs met the prespecified 0.50-point loss tolerance. Training process wall time was 106.9 versus 215.6 seconds by median on the same GPUs. The synthetic one-time central exchange used 2.15 versus 10.80 MB of tensor payload. This screen supports an independent efficiency confirmation.
 
 **Transport.** Both aggregators matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The current forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. These timings describe the single-host setup.
 
@@ -176,6 +178,8 @@ python -m fedllm.rank_study \
 
 For the classifier-only pilot, add `--head-only` and choose a fresh output directory. This keeps the pretrained backbone and initialized LoRA weights fixed. Each fresh study run checks its shard and validation checksums at load time, and checkpoint replay checks the frozen LoRA tensors. The classifier-only one-time baseline averages the three local heads directly.
 
+For a paired efficiency screen, use `--head-only --one-time-only --partition 43` with a fresh output directory. It retrains both local arms sequentially, alternates their order across seeds, and scores only validation. The screen records a 0.50-point allowable loss for both macro-F1 and worst-site macro-F1 on every paired repeat. An independent holdout is required for confirmation. For the tensor transport reference, run the three-rank `fedllm.benchmark_transport` with `--sizes clinc150-head clinc150-rank8`.
+
 ### One site per host
 
 On an approved test network, stage the same public files and calibrated head at all sites. Give each host only its assigned `node-N/` folder in the prepared dataset directory. Set the local GPU and routable Gloo network interface on each host, replacing the loopback setting used in the CPU demo. Define the same `recipe` array above using host-local input paths, then run the following with a different `SITE_RANK` of 0, 1, or 2 at each company. Set `RENDEZVOUS_HOST` to rank 0's address, reachable from all sites.
@@ -202,10 +206,24 @@ python -m fedllm.schedule_replay --output runs/schedule-baselines/synthetic.json
 
 The probe checks the fixture layout, direct mean, and scripted abort and duplicate handling. Its exposure ledger uses synthetic updates under a fixed example privacy mechanism. The scheduler reports job completion and capacity use on synthetic three-site traces. Cross-host authentication, filesystem permissions, and measured scheduling traces are separate deployment checks.
 
+### Persistent accounting on the training send path
+
+The optional release journal reserves each site's contributing DP steps before a round tensor can enter aggregation. Every rank must reserve successfully before any rank enters the round's tensor exchange. Each site uses a persistent directory for its fixed shard, mechanism and cumulative cap. The first launch enrolls the journal. Further runs reuse it with a new run ID and omit the enrollment flag. Repeat run IDs and automatic retransmissions are disabled. Reservations remain charged after an interrupted round, including cases where delivery remains uncertain.
+
+```bash
+CUDA_VISIBLE_DEVICES="" GLOO_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc-per-node=3 -m fedllm \
+  --task synthetic --device cpu --mode ring --rounds 1 --local-steps 1 --batch-size 4 \
+  --release-journal runs/release-journal --init-release-journal \
+  --release-run-id synthetic-01 --release-max-epsilon 2 --run-dir runs/release-test
+python -m fedllm.release_journal runs/release-journal/node-0.sqlite3
+```
+
+The supported accounting scope is a fixed record-level DP mechanism and one locally managed journal for each protected shard and site. The journal pins the accountant version. The optional per-run `--max-epsilon` gate is separate from the cumulative journal cap. A public benchmark run also requires `--partition-audit`. Preserve each enrolled journal across restarts. On synthetic three-rank tests, process exits after reservation and after exchange retained their charges. One site's depleted budget prevented the entire exchange. Cross-host identity, authenticated transport, all-site checkpoint agreement, and auditing of other releases are part of the separate deployment acceptance work.
+
 ## Next research milestones
 
-1. **Test persistent privacy accounting.** On the synthetic training path, verify that a failed budget reservation prevents sending and that the charge survives a controlled interruption after reservation or delivery.
-2. **Check classifier-only efficiency.** Pair one-time classifier and rank-8 averages on an additional validation partition. Measure tensor bytes and runtime at matched privacy. Set the utility and worst-site tolerances before an independent confirmation holdout.
-3. **Rehearse on three approved hosts.** Verify site permissions, authenticated transport and recovery on public or synthetic data. Measure wire bytes and round latency, then use them to calibrate scheduling traces.
+1. **Confirm classifier-only efficiency on an independent holdout.** Freeze the recipe and baseline, set the maximum acceptable loss in global and worst-site utility, and measure the complete one-time exchange at matched privacy.
+2. **Rehearse on three approved hosts.** Verify site permissions, authenticated transport, journal reconciliation and checkpoint recovery on public or synthetic data. Measure wire bytes and round latency, then use them to calibrate scheduling traces.
 
 In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

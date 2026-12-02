@@ -30,6 +30,8 @@ def verify_run(root):
         common["public_head_sha256"] = config.get("public_head_sha256")
         common["freeze_intent_head"] = config.get("freeze_intent_head", False)
         common["head_only"] = config.get("head_only", False)
+        common["release_run_id"] = config.get("release_run_id")
+        common["release_max_epsilon"] = config.get("release_max_epsilon")
         common["feature_view"] = config.get("feature_view")
         common["public_basis_sha256"] = config.get("public_basis_sha256")
         common["benchmark_sha256"] = config.get("benchmark_sha256")
