@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
+from .cfpb_blocks import macro_f1
 from .data import benchmark_tokenizer, encode_records, manifest_digest, read_benchmark, read_records
 from .lora_evaluate import install_tensors
 from .metrics import classification_scores
@@ -20,13 +21,9 @@ from .verify import verify_run
 
 def paired_intervals(matrices, *, draws=10000, seed=42, include_se=False):
     """Input axes are arm, June day, site, true class and predicted class."""
-    def f1(confusions):
-        denominator = confusions.sum(axis=-1) + confusions.sum(axis=-2)
-        return (2 * confusions.diagonal(axis1=-2, axis2=-1) / denominator.clip(min=1)).mean(axis=-1)
-
     def differences(per_site):
-        pooled = f1(per_site.sum(axis=-3))
-        worst = f1(per_site).min(axis=-1)
+        pooled = macro_f1(per_site.sum(axis=-3))
+        worst = macro_f1(per_site).min(axis=-1)
         return 100 * np.stack((pooled[0] - pooled[1], worst[0] - worst[1]), axis=-1)
 
     if (matrices.ndim != 5 or matrices.shape[0] != 2 or matrices.shape[-1] != matrices.shape[-2]
