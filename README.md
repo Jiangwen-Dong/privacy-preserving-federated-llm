@@ -4,7 +4,7 @@ This project studies whether companies can improve an intent classifier by train
 
 ## Project status
 
-The locked Banking77 and CLINC150 comparisons both support one-time averaging as the utility reference for the fixed recipe. Ring remains the decentralised transport under evaluation. The CLINC150 rank-4 validation pilot reduced ring payload by 40% and fell below the prespecified utility improvement threshold. The next deployment milestone is a three-host public-data test.
+The locked Banking77 and CLINC150 comparisons support one-time averaging as the utility reference for the fixed recipe. The CLINC150 classifier-only pilot cut ring tensor payload by 80% and fell below the utility improvement gate. The next deployment work is a synthetic test of persistent privacy accounting on the training send path, followed by a public-data rehearsal on three approved hosts.
 
 The repository tracks source, tests, configuration and this README. Research notes under `docs/`, the project proposal, data and experiment artifacts are stored in the local workspace or on the research server.
 
@@ -58,6 +58,8 @@ Ring minus one-time averaging was **−0.094 macro-F1 points**, with a bootstrap
 Ring minus the prespecified one-time effective average was **−0.002 macro-F1 points**, with a paired 95% interval of **[−0.151, +0.112]**. The interval stays below the +0.50-point threshold for advancing repeated communication on utility grounds. On the reference partition, adding noise at ε ≈ 2 cost 8.40 macro-F1 points relative to clipping alone. Tightening the budget to ε ≈ 1 cost a further 0.24 points for ring. All 36 DP ledgers passed recomputation.
 
 **CLINC150 rank pilot.** On partition 42 with three validation repeats, rank 4 improved the one-time effective mean by 0.12 macro-F1 points over rank 8, below the +0.50-point replication threshold. Ring DP moved by +0.01 points, and public clipping-only ring fell by 1.95 points. At the same verified ε ≈ 1.990 and δ = 10⁻⁵, the rank-4 ring carried 38,854,656 update bytes over four rounds, down from 64,806,912. These results cover one validation partition.
+
+**CLINC150 classifier-only pilot.** On the same validation partition and three repeats at ε ≈ 1.990, one-time classifier averaging scored 0.64870 macro-F1. The rank-8 effective average scored 0.64882 and the public initialization scored 0.64509. The classifier-only one-time change was −0.012 macro-F1 points, with a mean worst-site change of −0.015 points. Ring payload fell from 64,806,912 to 12,902,400 bytes. Public clipping-only ring fell by 5.10 macro-F1 points, and DP ring fell by 0.18 points. The result motivates a separate efficiency evaluation.
 
 **Transport.** Both aggregators matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The current forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. These timings describe the single-host setup.
 
@@ -172,6 +174,8 @@ python -m fedllm.rank_study \
   --output runs/clinc150-rank-pilot --parallel 2
 ```
 
+For the classifier-only pilot, add `--head-only` and choose a fresh output directory. This keeps the pretrained backbone and initialized LoRA weights fixed. Each fresh study run checks its shard and validation checksums at load time, and checkpoint replay checks the frozen LoRA tensors. The classifier-only one-time baseline averages the three local heads directly.
+
 ### One site per host
 
 On an approved test network, stage the same public files and calibrated head at all sites. Give each host only its assigned `node-N/` folder in the prepared dataset directory. Set the local GPU and routable Gloo network interface on each host, replacing the loopback setting used in the CPU demo. Define the same `recipe` array above using host-local input paths, then run the following with a different `SITE_RANK` of 0, 1, or 2 at each company. Set `RENDEZVOUS_HOST` to rank 0's address, reachable from all sites.
@@ -200,8 +204,8 @@ The probe checks the fixture layout, direct mean, and scripted abort and duplica
 
 ## Next research milestones
 
-1. **Test a classifier-only private update.** Freeze the backbone and adapter. On CLINC150 validation, compare the classifier-only update against the original LoRA recipe at matched privacy and retain a clipping-only control to measure the usable signal before noise.
-2. **Verify three-host collaboration in parallel.** Use approved separate hosts and public or synthetic data to measure file isolation, authenticated transport, bytes on the wire, and behaviour under delays, duplicate updates and interrupted rounds. Recompute cumulative spending for each externally visible release.
-3. **Calibrate scheduling traces.** Keep fixed and compute-only ordering as baselines. Calibrate the GPU, storage and network capacity traces using approved three-host measurements before evaluating a joint policy.
+1. **Test persistent privacy accounting.** On the synthetic training path, verify that a failed budget reservation prevents sending and that the charge survives a controlled interruption after reservation or delivery.
+2. **Check classifier-only efficiency.** Pair one-time classifier and rank-8 averages on an additional validation partition. Measure tensor bytes and runtime at matched privacy. Set the utility and worst-site tolerances before an independent confirmation holdout.
+3. **Rehearse on three approved hosts.** Verify site permissions, authenticated transport and recovery on public or synthetic data. Measure wire bytes and round latency, then use them to calibrate scheduling traces.
 
 In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

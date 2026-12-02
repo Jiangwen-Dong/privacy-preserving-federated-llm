@@ -59,7 +59,7 @@ def choose_cards(count, *, up_to=False):
 def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12,
               lr=0.001, clip=1.0, sigma=1.0, cap=2, seed=42, split="validation",
               control=None, devices=None, public_head=None, freeze_intent_head=False,
-              local_timing=False, task="banking77", lora_rank=None):
+              local_timing=False, task="banking77", lora_rank=None, head_only=False, partition_audit=None):
     if devices is None:
         devices = choose_cards(nodes)
     indices = [index for index, _ in devices]
@@ -78,10 +78,14 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
         command += ["--client-id", "2"]
     if public_head is not None:
         command += ["--public-head", str(public_head)]
+    if partition_audit is not None:
+        command += ["--partition-audit", str(partition_audit)]
     if freeze_intent_head:
         command += ["--freeze-intent-head"]
     if lora_rank is not None:
         command += ["--lora-rank", str(lora_rank)]
+    if head_only:
+        command += ["--head-only"]
     if local_timing:
         command += ["--local-timing"]
     if control is None:

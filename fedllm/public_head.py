@@ -34,7 +34,7 @@ def provenance(data, max_length):
 
 
 @torch.no_grad()
-def initialize_public_head(model, data, directory, max_length, *, freeze=False):
+def initialize_public_head(model, data, directory, max_length, *, freeze=False, head_only=False):
     root = Path(directory)
     manifest = json.loads((root / REPORT_FILENAME).read_text(encoding="utf-8"))
     if manifest["provenance"] != provenance(data, max_length):
@@ -51,6 +51,8 @@ def initialize_public_head(model, data, directory, max_length, *, freeze=False):
     if tensor.dtype != torch.float32 or not torch.isfinite(tensor).all():
         raise ValueError("Public intent head must contain finite float32 weights")
     target.copy_(tensor)
+    if head_only:
+        model.requires_grad_(False)
     target.requires_grad_(not freeze)
     return digest
 

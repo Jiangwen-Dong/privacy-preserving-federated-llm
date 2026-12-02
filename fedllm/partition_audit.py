@@ -7,7 +7,7 @@ from collections import Counter
 from itertools import combinations
 from pathlib import Path
 
-from .data import read_benchmark, read_records
+from .data import read_benchmark
 from .prepare import text_key
 
 PUBLIC_SPLITS = ("calibration", "validation", "test")
@@ -30,11 +30,14 @@ def audit_partition(root, reference=None):
 
     keysets = {}
     counts = []
+    shard_hashes = []
     for rank, size in enumerate(sizes):
-        rows = read_records(root / f"node-{rank}/train.jsonl")
+        payload = (root / f"node-{rank}/train.jsonl").read_bytes()
+        rows = [json.loads(row) for row in payload.splitlines()]
         keys = {text_key(row["text"]) for row in rows}
-        if len(keys) != len(rows) or len(rows) != size:
+        if not rows or len(keys) != len(rows) or len(rows) != size:
             raise ValueError(f"Unexpected count or duplicate training text at site {rank}")
+        shard_hashes.append(hashlib.sha256(payload).hexdigest())
         histogram = Counter(row["label"] for row in rows)
         if not histogram.keys() <= set(range(classes)):
             raise ValueError(f"Unknown labels at site {rank}")
@@ -57,6 +60,7 @@ def audit_partition(root, reference=None):
         "partition_seed": benchmark.get("partition_seed", benchmark["seed"]),
         "alpha": benchmark["alpha"],
         "shard_sizes": sizes,
+        "shard_sha256": shard_hashes,
         "intents_per_site": [sum(count > 0 for count in site) for site in counts],
         "pairwise_total_variation": distances,
         "public_sha256": public_hashes,

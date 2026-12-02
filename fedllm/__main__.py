@@ -74,11 +74,15 @@ def parse_args():
     parser.add_argument("--local-timing", action="store_true",
                         help="Keep timing in per-rank logs instead of reducing it across peers.")
     parser.add_argument("--data-dir", help="Prepared client shards and public holdout.")
+    parser.add_argument("--partition-audit", help="Checksum manifest for a prepared public benchmark.")
     parser.add_argument("--client-id", type=int,
                         help="Select a prepared shard for single-process local training.")
     parser.add_argument("--public-head", help="Directory containing a calibrated public intent head.")
-    parser.add_argument("--freeze-intent-head", action="store_true",
-                        help="Keep the calibrated intent head fixed during adaptation.")
+    trainable = parser.add_mutually_exclusive_group()
+    trainable.add_argument("--freeze-intent-head", action="store_true",
+                           help="Keep the calibrated intent head fixed during adaptation.")
+    trainable.add_argument("--head-only", action="store_true",
+                           help="Train only the calibrated intent head and freeze the LoRA adapter.")
     args = parser.parse_args()
     if args.delta >= 1:
         parser.error("--delta must be less than one")
@@ -88,12 +92,16 @@ def parse_args():
         parser.error("The benchmark requires --data-dir from python -m fedllm.prepare")
     if args.task == "synthetic" and (args.client_id is not None or args.eval_split != "test"):
         parser.error("--client-id and --eval-split validation require a prepared benchmark")
+    if args.task == "synthetic" and args.partition_audit is not None:
+        parser.error("--partition-audit requires a prepared benchmark")
     if args.client_id is not None and args.client_id < 0:
         parser.error("--client-id must be nonnegative")
     if args.public_head is not None and args.task == "synthetic":
         parser.error("--public-head requires a prepared benchmark")
     if args.freeze_intent_head and args.public_head is None:
         parser.error("--freeze-intent-head requires --public-head")
+    if args.head_only and args.public_head is None:
+        parser.error("--head-only requires --public-head")
     args.no_dp = args.no_dp or args.clip_only
     if args.no_dp and args.max_epsilon is not None:
         parser.error("--max-epsilon requires DP")
@@ -110,12 +118,13 @@ def load_parameters(parameters, vector):
 
 
 @torch.no_grad()
-def check_federation(args, data, model, public_head_sha256):
-    paths = {"data_dir", "run_dir", "public_head"}
+def check_federation(args, data, model, public_head_sha256, partition_audit):
+    paths = {"data_dir", "run_dir", "public_head", "partition_audit"}
     shared_args = {key: value for key, value in vars(args).items() if key not in paths}
     payload = {
         "args": shared_args, "benchmark": data.benchmark, "model_revision": MODEL_REVISION,
         "public_head_sha256": public_head_sha256,
+        "partition_audit": partition_audit,
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
     for name, parameter in model.named_parameters():
@@ -128,10 +137,15 @@ def check_federation(args, data, model, public_head_sha256):
 def run(args, rank, nodes, device):
     torch.manual_seed(args.seed)
     shard = rank if args.client_id is None else args.client_id
+    partition_audit = None
+    if args.partition_audit is not None:
+        partition_audit = json.loads(Path(args.partition_audit).read_text(encoding="utf-8"))
+        if not isinstance(partition_audit, dict):
+            raise ValueError("Partition audit must be a JSON object")
     if args.task in BENCHMARKS:
         expected_nodes = nodes if args.client_id is None else None
         data = load_client_data(args.data_dir, shard, expected_nodes, args.max_length,
-                                args.eval_split, task=args.task)
+                                args.eval_split, task=args.task, partition_audit=partition_audit)
     else:
         data = synthetic_data(rank, args.seed, args.max_length)
     if args.batch_size > len(data.train):
@@ -157,11 +171,11 @@ def run(args, rank, nodes, device):
     public_head_sha256 = None
     if args.public_head is not None:
         public_head_sha256 = initialize_public_head(
-            model, data, args.public_head, args.max_length, freeze=args.freeze_intent_head
+            model, data, args.public_head, args.max_length, freeze=args.freeze_intent_head, head_only=args.head_only
         )
     parameters = [param for param in model.parameters() if param.requires_grad]
     if nodes > 1:
-        check_federation(args, data, model, public_head_sha256)
+        check_federation(args, data, model, public_head_sha256, partition_audit)
     output = None
     if args.run_dir:
         output = Path(args.run_dir) / f"node-{rank}"

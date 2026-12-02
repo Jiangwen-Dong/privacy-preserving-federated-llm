@@ -18,13 +18,15 @@ from .public_head import initialize_public_head
 from .verify import verify_run
 
 
-def checkpoint_tensors(path, reference, trainable_count):
+def checkpoint_tensors(path, reference, stored_count, *, head_only=False):
     stored = load_file(path / "adapter/adapter_model.safetensors")
-    if stored.keys() != reference.keys() or sum(weight.numel() for weight in stored.values()) != trainable_count:
-        raise ValueError(f"Expected the same trainable tensors as in the live model at {path}")
+    if stored.keys() != reference.keys() or sum(weight.numel() for weight in stored.values()) != stored_count:
+        raise ValueError(f"Expected the same adapter tensors as in the live model at {path}")
     for key, tensor in stored.items():
         if tensor.shape != reference[key].shape or tensor.dtype != torch.float32 or not tensor.isfinite().all():
-            raise ValueError(f"Invalid trainable tensor {key} at {path}")
+            raise ValueError(f"Invalid adapter tensor {key} at {path}")
+        if head_only and ".lora_" in key:
+            torch.testing.assert_close(tensor, reference[key].cpu(), rtol=0, atol=0)
     return stored
 
 
@@ -112,12 +114,16 @@ def evaluate_run(args):
     data = SimpleNamespace(label_names=benchmark["label_names"], pad_token_id=tokenizer.pad_token_id,
                            benchmark=benchmark)
     model = build_model(task, data, device, lora_rank=config.get("lora_rank", DEFAULT_LORA_RANK))
-    head_digest = initialize_public_head(model, data, args.public_head, config["max_length"])
+    head_only = config.get("head_only", False)
+    head_digest = initialize_public_head(model, data, args.public_head, config["max_length"], head_only=head_only)
     if head_digest != config["public_head_sha256"]:
         raise ValueError("Run and public initialization differ")
     reference = get_peft_model_state_dict(model)
+    if sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad) != config["trainable_parameters"]:
+        raise ValueError("Checkpoint trainable parameter count differs from the replay model")
+    stored_count = sum(weight.numel() for weight in reference.values())
     checkpoints = [
-        checkpoint_tensors(path.parent, reference, config["trainable_parameters"]) for path in paths
+        checkpoint_tensors(path.parent, reference, stored_count, head_only=head_only) for path in paths
     ]
     classes = len(data.label_names)
     counts = None if audit is None else torch.tensor(audit["label_counts"])
@@ -142,11 +148,18 @@ def evaluate_run(args):
                            and args.device == config["device"])
     if config["mode"] == "local":
         scores = [score(weights, [rank]) for rank, weights in enumerate(checkpoints)]
-        result.update(clients=scores, one_time_average=score(mean_tensors(checkpoints), range(len(paths))))
+        average = mean_tensors(checkpoints)
+        if head_only:
+            average.update({key: value for key, value in checkpoints[0].items() if ".lora_" in key})
+        result.update(clients=scores, one_time_average=score(average, range(len(paths))))
         if getattr(args, "effective_average", False):
-            tensors, relative_error = mean_effective_tensors(checkpoints)
-            result["one_time_effective_average"] = score(tensors, range(len(paths)))
-            result["effective_average_relative_error"] = relative_error
+            if head_only:
+                result["one_time_effective_average"] = result["one_time_average"]
+                result["effective_average_relative_error"] = 0.0
+            else:
+                tensors, relative_error = mean_effective_tensors(checkpoints)
+                result["one_time_effective_average"] = score(tensors, range(len(paths)))
+                result["effective_average_relative_error"] = relative_error
     else:
         maximum_difference = 0.0
         for peer in checkpoints[1:]:

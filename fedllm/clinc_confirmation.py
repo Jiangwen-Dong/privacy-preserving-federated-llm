@@ -52,8 +52,6 @@ def inspect_data(source):
             train_inputs = pool
         if pool != train_inputs:
             raise ValueError("Prepared client partitions use different training inputs")
-        audit["shard_sha256"] = [hashlib.sha256((data / f"node-{site}/train.jsonl").read_bytes()).hexdigest()
-                                 for site in range(3)]
         audits[partition] = audit
     public = {split: read_records(reference / f"public/{split}.jsonl")
               for split in ("calibration", "validation", "test")}
@@ -110,13 +108,15 @@ def study_cases(source, output, sigmas, fresh):
 
 def verify_score(case, score, reports, split, audit, head_sha):
     rank = case.get("lora_rank", DEFAULT_LORA_RANK)
+    head_only = case.get("head_only", False)
     for site, report in enumerate(reports):
         config = report["config"]
         expected = {**RECIPE, "task": "clinc150", "model": MODEL_ID, "model_revision": MODEL_REVISION,
                     "mode": case["mode"], "seed": case["seed"], "partition_seed": case["partition"],
                     "partition_alpha": 0.5, "node": site, "shard_id": site, "world_size": 3,
                     "train_examples": audit["shard_sizes"][site], "public_head_sha256": head_sha,
-                    "trainable_parameters": 134400 + 67584 * rank, "freeze_intent_head": False, "eval_limit": None,
+                    "trainable_parameters": 134400 if head_only else 134400 + 67584 * rank,
+                    "freeze_intent_head": False, "eval_limit": None,
                     "eval_split": "validation", "device": "cuda", "local_timing": True,
                     "no_dp": case["control"] is not None, "clip_only": case["control"] == "clipping"}
         if case["cap"] is not None:
@@ -125,6 +125,8 @@ def verify_score(case, score, reports, split, audit, head_sha):
                     if config.get(key) != value}
         if config.get("lora_rank", DEFAULT_LORA_RANK) != rank:
             mismatch["lora_rank"] = (config.get("lora_rank"), rank)
+        if config.get("head_only", False) != head_only:
+            mismatch["head_only"] = (config.get("head_only"), head_only)
         if mismatch:
             raise ValueError(f"{case['name']}, site {site}: unmatched configuration {mismatch}")
     privacy = score["privacy"]
@@ -155,29 +157,30 @@ def score_case(case, split, args, head, audit, head_sha, card):
     reports = [read_json(run / f"node-{site}/metrics.json") for site in range(3)]
     name = case["name"]
     score_path = args.output / f"{name}.{split}.json"
-    if not score_path.exists():
-        command = [sys.executable, "-m", "fedllm.lora_evaluate", "--run-dir", str(run),
-                   "--data-dir", str(args.source / f"clinc150-{partition}"), "--public-head", str(head),
-                   "--partition-audit", str(args.output / f"audit-{partition}.json"), "--split", split,
-                   "--effective-average"]
-        if case["mode"] == "local" and case["seed"] == 42 and case["cap"] == 2:
-            command.append("--score-public-head")
-        with (args.output / f"{name}.{split}.log").open("a", encoding="utf-8") as log:
-            process = subprocess.run(command, stdout=subprocess.PIPE, stderr=log, text=True, check=True,
-                                     env={**os.environ, "CUDA_VISIBLE_DEVICES": card[1]})
-        score = json.loads(process.stdout)
-    else:
-        score = read_json(score_path)
+    command = [sys.executable, "-m", "fedllm.lora_evaluate", "--run-dir", str(run),
+               "--data-dir", str(args.source / f"clinc150-{partition}"), "--public-head", str(head),
+               "--partition-audit", str(args.output / f"audit-{partition}.json"), "--split", split,
+               "--effective-average"]
+    if case["mode"] == "local" and case["seed"] == 42 and case["cap"] == 2:
+        command.append("--score-public-head")
+    with (args.output / f"{name}.{split}.log").open("a", encoding="utf-8") as log:
+        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=log, text=True, check=True,
+                                 env={**os.environ, "CUDA_VISIBLE_DEVICES": card[1]})
+    score = json.loads(process.stdout)
     results = verify_score(case, score, reports, split, audit, head_sha)
-    if not score_path.exists():
-        save_json(score_path, score)
-    return {"case": case, "scores": results, "privacy": score["privacy"],
+    save_json(score_path, score)
+    result = {"case": case, "scores": results, "privacy": score["privacy"],
             "max_peer_difference": score.get("max_peer_difference"),
             "effective_average_relative_error": score.get("effective_average_relative_error"),
             "trainable_parameters": reports[0]["config"]["trainable_parameters"],
             "train_seconds": max(report["summary"]["total_train_s"] for report in reports),
             "peak_train_vram_bytes": max(report["summary"]["peak_train_vram_bytes"] for report in reports),
             "sent_payload_bytes": sum(row["sent_payload_bytes"] for report in reports for row in report["rounds"])}
+    if case["control"] == "clipping":
+        result["clip_fraction_by_site"] = [sum(row["clipped_examples"] for row in report["rounds"])
+                                          / sum(row["processed_examples"] for row in report["rounds"])
+                                          for report in reports]
+    return result
 
 
 def comparison(rows):
@@ -219,6 +222,8 @@ def train_case(case, args, head, devices):
                     steps=RECIPE["local_steps"], lr=RECIPE["lr"], clip=RECIPE["clip"],
                     sigma=case["sigma"], cap=case["cap"], seed=case["seed"], devices=devices,
                     public_head=head, local_timing=True, lora_rank=case.get("lora_rank"),
+                    head_only=case.get("head_only", False),
+                    partition_audit=args.output / f"audit-{case['partition']}.json",
                     control={"clipping": "--clip-only", "ordinary": "--no-dp"}.get(case["control"]))
     save_json(args.output / f"{case['name']}.training.json", raw)
 

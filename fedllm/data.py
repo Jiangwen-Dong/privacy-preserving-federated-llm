@@ -41,14 +41,14 @@ def read_benchmark(root, task=None):
 def read_records(path, expected_sha256=None):
     payload = path.read_bytes()
     if expected_sha256 is not None and hashlib.sha256(payload).hexdigest() != expected_sha256:
-        raise ValueError(f"Public split checksum mismatch at {path}")
+        raise ValueError(f"Dataset checksum mismatch at {path}")
     rows = [json.loads(line) for line in payload.decode("utf-8").splitlines()]
     if not rows:
         raise ValueError(f"Empty split at {path}")
     return rows
 
 
-def read_client_records(data_dir, rank, nodes, eval_split="test", *, task=None):
+def read_client_records(data_dir, rank, nodes, eval_split="test", *, task=None, partition_audit=None):
     root = Path(data_dir)
     benchmark = read_benchmark(root, task)
     if nodes is not None and benchmark["nodes"] != nodes:
@@ -58,8 +58,18 @@ def read_client_records(data_dir, rank, nodes, eval_split="test", *, task=None):
     if eval_split not in {"test", "validation"}:
         raise ValueError(f"Unknown public evaluation split {eval_split}")
 
-    train = read_records(root / f"node-{rank}/train.jsonl")
-    evaluation = read_records(root / "public" / f"{eval_split}.jsonl")
+    shard_hash = eval_hash = None
+    if partition_audit is not None:
+        audit = partition_audit
+        if (audit["partition_seed"] != benchmark.get("partition_seed", benchmark["seed"])
+                or audit["shard_sizes"] != benchmark["shard_sizes"]):
+            raise ValueError("Partition audit does not match the benchmark")
+        shard_hash = audit["shard_sha256"][rank]
+        eval_hash = audit["public_sha256"][eval_split]
+        if not isinstance(shard_hash, str) or not isinstance(eval_hash, str):
+            raise ValueError("Partition audit needs checksum strings for the shard and evaluation split")
+    train = read_records(root / f"node-{rank}/train.jsonl", shard_hash)
+    evaluation = read_records(root / "public" / f"{eval_split}.jsonl", eval_hash)
     return train, evaluation, benchmark
 
 
@@ -96,8 +106,9 @@ def encode_benchmark(train, evaluation, benchmark, max_length):
     )
 
 
-def load_client_data(data_dir, rank, nodes, max_length, eval_split, *, task):
-    train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split, task=task)
+def load_client_data(data_dir, rank, nodes, max_length, eval_split, *, task, partition_audit=None):
+    train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split, task=task,
+                                                       partition_audit=partition_audit)
     return encode_benchmark(train, evaluation, benchmark, max_length)
 
 
