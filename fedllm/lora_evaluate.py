@@ -118,7 +118,8 @@ def evaluate_run(args):
     freeze_a = config.get("freeze_lora_a", False)
     model = build_model(task, data, device, lora_rank=config.get("lora_rank", DEFAULT_LORA_RANK), freeze_lora_a=freeze_a)
     head_only = config.get("head_only", False)
-    head_digest = initialize_public_head(model, data, args.public_head, config["max_length"], head_only=head_only)
+    calibration_length = config.get("public_head_max_length") or config["max_length"]
+    head_digest = initialize_public_head(model, data, args.public_head, calibration_length, head_only=head_only)
     if head_digest != config["public_head_sha256"]:
         raise ValueError("Run and public initialization differ")
     reference = get_peft_model_state_dict(model)

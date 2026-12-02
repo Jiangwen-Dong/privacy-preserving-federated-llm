@@ -67,7 +67,7 @@ Ring minus the prespecified one-time effective average was **−0.002 macro-F1 p
 
 **CFPB company validation.** Each site uses published complaints about one company, with 817 training records for Bank of America, 1,217 for JPMorgan Chase and 864 for Wells Fargo. The three labels are checking or savings account, credit card, and mortgage. April–May 2024 provides training, June provides 1,378 later validation cases and July is held out. The input contains only the published narrative. A separate 150-example sample from other companies in the training period calibrates the public classifier. Data preparation checks the publisher archive checksum, complaint IDs, and normalized templates across sites and splits. [Official archive](https://www.consumerfinance.gov/foia-requests/foia-electronic-reading-room/cfpb-consumer-complaint-database-narratives-archive/)
 
-| June validation method | Seed 42 pooled macro-F1 | Seed 43 pooled macro-F1 | Seed 43 worst-company macro-F1 |
+| June validation method at 256 tokens | Seed 42 pooled macro-F1 | Seed 43 pooled macro-F1 | Seed 43 worst-company macro-F1 |
 | --- | ---: | ---: | ---: |
 | Public head | 0.49406 | 0.49406 | 0.44229 |
 | Classifier-only, independent local | — | 0.51494 | 0.46175 |
@@ -77,6 +77,19 @@ Ring minus the prespecified one-time effective average was **−0.002 macro-F1 p
 
 The seed-43 local and shared scores use the same locally trained adapters and holdout cases. The pooled score sums the three confusion matrices before computing macro-F1. Each run used ε ≤ 1.990 at δ = 10⁻⁵. The four releases together cost at most ε = 3.241 in the study journal. For classifier-only minus rank-8, the seed-43 paired day-bootstrap 95% intervals were [−0.520, +0.708] points for pooled macro-F1 and [−0.744, +1.603] for the worst company. Both cross the provisional −0.50-point noninferiority margin. These intervals condition on the two fitted checkpoints and on the June sampling window. July has yet to be scored.
 
+**Does reading more of the complaint help?** At 256 tokens, 611 of 1,378 June narratives were truncated. At 512, 217 were truncated. Two further classifier-only runs kept the same public initialization, site partitions, optimizer schedule and per-run privacy bound. Each row below shows the change from training and scoring at 256. Intervals resample the same 30 June days across all companies and both methods.
+
+| Training / scoring tokens | Seed | Pooled macro-F1 change, points [95% CI] | Worst-company change, points [95% CI] |
+| --- | ---: | ---: | ---: |
+| 256 / 512 | 42 | +2.87 [+0.78, +4.82] | +3.36 [−0.90, +6.26] |
+| 256 / 512 | 43 | +2.54 [+0.44, +4.58] | +2.49 [−1.77, +5.74] |
+| 512 / 512 | 42 | +2.91 [+0.86, +4.92] | +3.06 [−1.17, +5.70] |
+| 512 / 512 | 43 | +2.14 [−0.26, +4.37] | +2.60 [−1.94, +5.90] |
+
+Both options missed the prespecified worst-company gate, which requires a mean gain of at least 0.50 points, a positive worst-company lower bound and a pooled lower bound above −0.50 at each seed. At 512/512 independent local heads also scored higher than their fused counterparts at both seeds. Across 112 June mortgages, the 256/256 shared head correctly classified 67 and 68 at seeds 42 and 43. The 512/512 head correctly classified 60 and 62. The public-only head reached 0.52927 pooled macro-F1 at 512, compared with 0.53146 and 0.53247 for the shared 512-trained heads.
+
+At seed 43 on the same three RTX 3090s, moving from 256/256 to 512/512 increased training process wall time from 45.7 to 51.4 seconds and peak allocated memory from 1.23 to 1.51 GiB. Both sent 43,008 tensor bytes. On a separate idle RTX 3090, scoring all 1,378 pretokenized cases took a median of 6.23 seconds at 256 and 12.17 seconds at 512 over four timed passes per length, using the public head and batch 32. The six releases now compose to a maximum record-level ε of 3.893 at δ = 10⁻⁵ under the enrolled cap of 4. Evaluating these released models on published holdouts incurs no further training charge.
+
 **Transport.** Both aggregators matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The current forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. These timings describe the single-host setup.
 
 ## Evaluation metrics and gates
@@ -84,7 +97,7 @@ The seed-43 local and shared scores use the same locally trained adapters and ho
 | Measure | Reporting rule |
 | --- | --- |
 | Task utility | Primary metric is macro-F1 on the shared holdout, computed as the unweighted mean of intent-level F1 scores. Also report accuracy. A change from 0.6500 to 0.6550 is +0.50 macro-F1 points. |
-| Per-site utility | Report each site's score and the worst-site macro-F1. The public simulation estimates site-specific scores by reweighting the shared confusion matrix by each site's intent frequencies. With partner data, evaluate site-local holdouts under a common label and metric definition. |
+| Per-site utility | Report each site's score and the worst-site macro-F1. Banking77 and CLINC150 reweight a shared holdout using site intent frequencies. CFPB directly scores each company's later complaints and pools the three confusion matrices for the overall score. |
 | Privacy | Report each client's verified ε and the maximum at a common δ. Use maximum ε ≤ 2 at δ = 10⁻⁵ for the main record-level comparison. Public research sweeps use caps of 1, 2, and 4 with the same δ. |
 | Systems | Report total and busiest-rank update bytes, median and p95 round time, end-to-end training time, and peak GPU memory. Identify the hosts and network setup used for each measurement. Report tensor payload bytes separately from wire traffic. |
 | Uncertainty | Report the individual repeats and partitions, mean and standard deviation, and a 95% interval for the method difference. Resample partitions and repetitions within partitions for the cross-partition estimate. Distinct sharding seeds on one public corpus measure sensitivity to partitions of that corpus. |
@@ -273,9 +286,18 @@ python -m fedllm.cfpb_development --data runs/cfpb --output runs/cfpb-dev --pair
 python -m fedllm.cfpb_uncertainty --data runs/cfpb --study runs/cfpb-dev
 ```
 
+To reproduce the context study on a fresh copy of the public benchmark, first complete the two original development stages above. The next two commands charge the same journals for their fifth and sixth releases. For an already completed study, run the evaluation command directly. The evaluator selects an idle GPU and verifies its physical UUID in the scoring process. Add `--timing-only` and choose a different output file to measure inference on pretokenized June complaints.
+
+```bash
+python -m fedllm.cfpb_context_train --data runs/cfpb --study runs/cfpb-dev --output runs/cfpb-context --seed 42
+python -m fedllm.cfpb_context_train --data runs/cfpb --study runs/cfpb-dev --output runs/cfpb-context --seed 43
+python -m fedllm.cfpb_context --data runs/cfpb --study runs/cfpb-dev \
+  --context runs/cfpb-context --output runs/cfpb-context/june.json
+```
+
 ## Next research milestones
 
-1. **Power the independent company evaluation.** Prespecify the minimum useful gain over each company's independent local model, the allowable global and worst-company losses, and the time and transfer savings required. Use development data to assess a longer context window and the number of calendar blocks and minority-class complaints needed before opening an independent holdout.
+1. **Design the independent company evaluation.** Keep 256/256 as the reference and 256/512 as the inference-only candidate. Under a provisional 0.50-point noninferiority margin, June's paired variation projects roughly 501 independent calendar days for the 256-token classifier-only versus rank-8 comparison. A separate mortgage-recall precision target of ±5 points at 95% requires approximately 385 mortgage complaints per company under independent sampling. Inventory aggregate counts by month and company, check temporal dependence and freeze the protocol before scoring a future period. July remains sealed.
 2. **Rehearse on three approved hosts.** Verify site permissions, authenticated transport, journal reconciliation and checkpoint recovery on public or synthetic data. Measure wire bytes and round latency, then use them to calibrate scheduling traces.
 
 In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

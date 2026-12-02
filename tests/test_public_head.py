@@ -9,7 +9,7 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import save
 
-from fedllm.__main__ import check_federation
+from fedllm.__main__ import check_federation, parse_args
 from fedllm.data import DATASET_REVISION, load_public_calibration, read_client_records, synthetic_data
 from fedllm.model import build_model
 from fedllm.partition_audit import audit_partition
@@ -23,6 +23,15 @@ from fedllm.public_head import (
 
 
 class PublicHeadTests(unittest.TestCase):
+    def test_calibration_length_defaults_to_training_length_and_can_be_pinned(self):
+        command = ["fedllm", "--task", "cfpb", "--data-dir", "company", "--public-head", "head",
+                   "--max-length", "512"]
+        with patch("sys.argv", command):
+            self.assertEqual(parse_args().public_head_max_length, 512)
+        with patch("sys.argv", [*command, "--public-head-max-length", "256"]):
+            args = parse_args()
+        self.assertEqual((args.max_length, args.public_head_max_length), (512, 256))
+
     def test_federation_fingerprint_includes_the_audit_contents(self):
         model = torch.nn.Linear(1, 1)
         data = SimpleNamespace(benchmark={"seed": 42})

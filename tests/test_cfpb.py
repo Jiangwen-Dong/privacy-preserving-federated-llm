@@ -2,15 +2,45 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
 import numpy as np
 
 from fedllm.cfpb import COMPANIES, PRODUCTS, audit_company_files, prepare_rows
-from fedllm.data import read_client_records
+from fedllm.cfpb_context import advance, independent_size, score_on_selected_gpu, summarize
 from fedllm.cfpb_uncertainty import paired_intervals
+from fedllm.data import read_client_records
 
 
 class CompanySplitTests(unittest.TestCase):
+    def test_replay_stops_if_cuda_resolves_another_physical_card(self):
+        with (patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(uuid="busy")),
+              patch("torch.cuda.device_count", return_value=1),
+              self.assertRaisesRegex(RuntimeError, "selected was GPU-idle")):
+            score_on_selected_gpu(None, "GPU-idle")
+
+    def test_day_comparison_rejects_changed_company_support(self):
+        counts = np.ones((2, 30, 3, 3, 3), dtype=int)
+        counts[1, 1, 2, 0, 0] += 1
+        with self.assertRaisesRegex(ValueError, "true-class counts"):
+            paired_intervals(counts, draws=100)
+
+    def test_context_gate_requires_both_seeds_and_mortgage_uses_true_support(self):
+        first = {"pooled": {"difference_points": 0, "ci95_points": [-.49, .3], "bootstrap_se_points": .4},
+                 "worst_site": {"difference_points": .7, "ci95_points": [.01, .9], "bootstrap_se_points": .5}}
+        self.assertTrue(advance([first, first]))
+        second = {**first, "worst_site": {**first["worst_site"], "ci95_points": [0., 1.]}}
+        self.assertFalse(advance([first, second]))
+        matrix = np.array([[[[1, 2], [3, 6]], [[1, 2], [2, 3]]]])
+        scores = summarize(matrix, 1)
+        self.assertEqual(scores["mortgage_support"], [9, 5])
+        np.testing.assert_allclose(scores["mortgage_recall"], [2/3, 3/5])
+        size = independent_size([first, first], [23, 16, 73])
+        self.assertEqual(size["noninferiority_days"], 316)
+        self.assertEqual(size["mortgages_per_site"], 385)
+        self.assertEqual(size["months_at_june_rate"], [17, 25, 6])
+
     def test_day_bootstrap_keeps_identical_predictions_paired(self):
         counts = np.random.default_rng(42).integers(1, 12, size=(30, 3, 3, 3))
         intervals = paired_intervals(np.stack((counts, counts)), draws=100)

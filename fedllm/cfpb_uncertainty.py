@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,7 @@ from .one_time import adapter_digest
 from .verify import verify_run
 
 
-def paired_intervals(matrices, *, draws=10000, seed=42):
+def paired_intervals(matrices, *, draws=10000, seed=42, include_se=False):
     """Input axes are arm, June day, site, true class and predicted class."""
     def f1(confusions):
         denominator = confusions.sum(axis=-1) + confusions.sum(axis=-2)
@@ -28,15 +29,48 @@ def paired_intervals(matrices, *, draws=10000, seed=42):
         worst = f1(per_site).min(axis=-1)
         return 100 * np.stack((pooled[0] - pooled[1], worst[0] - worst[1]), axis=-1)
 
+    if (matrices.ndim != 5 or matrices.shape[0] != 2 or matrices.shape[-1] != matrices.shape[-2]
+            or (matrices < 0).any() or not np.array_equal(matrices[0].sum(-1), matrices[1].sum(-1))):
+        raise ValueError("Expected two arms with identical day, company and true-class counts")
     n_days = matrices.shape[1]
     counts = np.random.default_rng(seed).multinomial(n_days, np.full(n_days, 1 / n_days), size=draws)
     sampled = np.einsum("rd,adsij->arsij", counts, matrices)
     if (sampled.sum(axis=(-1, -2)) == 0).any():
         raise ValueError("Day resampling produced an empty company holdout")
-    interval = np.quantile(differences(sampled), [0.025, 0.975], axis=0)
+    samples = differences(sampled)
+    interval = np.quantile(samples, [0.025, 0.975], axis=0)
     estimates = differences(matrices.sum(axis=1))
-    return {metric: {"difference_points": float(estimates[i]), "ci95_points": interval[:, i].tolist()}
-            for i, metric in enumerate(("pooled", "worst_site"))}
+    result = {metric: {"difference_points": float(estimates[i]), "ci95_points": interval[:, i].tolist()}
+              for i, metric in enumerate(("pooled", "worst_site"))}
+    if include_se:
+        for endpoint, se in zip(result.values(), samples.std(axis=0, ddof=1), strict=True):
+            endpoint["bootstrap_se_points"] = float(se)
+    return result
+
+
+def june_rows(data, audit, sites):
+    for site in range(sites):
+        digest = audit["site_split_sha256"]["validation"][site]
+        rows = read_records(data / f"node-{site}/validation.jsonl", digest)
+        meta = json.loads((data / f"node-{site}/validation-days.json").read_text())
+        dates = [date.fromisoformat(day) for day in meta["days"]]
+        if (meta["validation_sha256"] != digest or len(dates) != len(rows) or not dates
+                or any((d.year, d.month) != (2024, 6) for d in dates) or dates != sorted(dates)):
+            raise ValueError("June day groups differ from the validation split")
+        yield rows, torch.tensor([d.day - 1 for d in dates])
+
+
+@torch.no_grad()
+def daily_confusions(model, sets, classes, device, batch_size):
+    matrices = np.zeros((30, len(sets), classes, classes), dtype=np.int64)
+    for site, (dataset, days) in enumerate(sets):
+        bins = torch.zeros(30 * classes * classes, dtype=torch.int64)
+        for ids in torch.arange(len(dataset)).split(batch_size):
+            tokens, mask, target = dataset[ids]
+            pred = logits(model, tokens, mask, device).argmax(-1).cpu()
+            bins += torch.bincount((days[ids] * classes + target) * classes + pred, minlength=len(bins))
+        matrices[:, site] = bins.view(30, classes, classes).numpy()
+    return matrices
 
 
 @torch.no_grad()
@@ -49,18 +83,8 @@ def study(data, study_root, device):
     labels = benchmark["label_names"]
     classes = len(labels)
     model_data = SimpleNamespace(label_names=labels, pad_token_id=tokenizer.pad_token_id)
-    sets = []
-    for site in range(len(benchmark["companies"])):
-        digest = audit["site_split_sha256"]["validation"][site]
-        rows = read_records(data / f"node-{site}/validation.jsonl", digest)
-        meta = json.loads((data / f"node-{site}/validation-days.json").read_text())
-        if (meta["validation_sha256"] != digest or len(meta["days"]) != len(rows)
-                or any(not d.startswith("2024-06-") for d in meta["days"])):
-            raise ValueError("June day groups differ from the validation split")
-        days = torch.tensor([int(d[-2:]) - 1 for d in meta["days"]])
-        if days.min() < 0 or days.max() >= 30:
-            raise ValueError("Invalid June day")
-        sets.append((encode_records(rows, tokenizer, 256), days))
+    sets = [(encode_records(rows, tokenizer, 256), days)
+            for rows, days in june_rows(data, audit, len(benchmark["companies"]))]
     results = {}
     for run_seed, folder, prefix in [(42, study_root, ""), (43, study_root / "paired-local", "paired-")]:
         model = build_model("cfpb", model_data, device).eval()
@@ -76,13 +100,7 @@ def study(data, study_root, device):
             if adapter_digest(tensors) != ledger["release_receipt"]["adapter_sha256"]:
                 raise ValueError("Unconfirmed checkpoint")
             install_tensors(model, tensors)
-            for site, (dataset, days) in enumerate(sets):
-                bins = torch.zeros(30 * classes * classes, dtype=torch.int64)
-                for ids in torch.arange(len(dataset)).split(cfg["eval_batch_size"]):
-                    tokens, mask, target = dataset[ids]
-                    pred = logits(model, tokens, mask, device).argmax(-1).cpu()
-                    bins += torch.bincount((days[ids] * classes + target) * classes + pred, minlength=len(bins))
-                matrices[arm, :, site] = bins.view(30, classes, classes).numpy()
+            matrices[arm] = daily_confusions(model, sets, classes, device, cfg["eval_batch_size"])
             if cfg["device"] == device.type:
                 expected = json.loads((folder / (prefix + name + ".json")).read_text())["scores"]["shared"]
                 per_site = torch.from_numpy(matrices[arm].sum(axis=0))

@@ -90,6 +90,8 @@ def parse_args():
     parser.add_argument("--client-id", type=int,
                         help="Select a prepared shard for single-process local training.")
     parser.add_argument("--public-head", help="Directory containing a calibrated public intent head.")
+    parser.add_argument("--public-head-max-length", type=positive_int,
+                        help="Input length used to calibrate the public head. Defaults to --max-length.")
     trainable = parser.add_mutually_exclusive_group()
     trainable.add_argument("--freeze-lora-a", action="store_true",
                            help="Keep common LoRA A fixed while adapting B and the classifier.")
@@ -115,6 +117,10 @@ def parse_args():
         parser.error("--client-id must be nonnegative")
     if args.public_head is not None and args.task == "synthetic":
         parser.error("--public-head requires a prepared benchmark")
+    if args.public_head_max_length is not None and args.public_head is None:
+        parser.error("--public-head-max-length requires --public-head")
+    if args.public_head is not None and args.public_head_max_length is None:
+        args.public_head_max_length = args.max_length
     if args.freeze_intent_head and args.public_head is None:
         parser.error("--freeze-intent-head requires --public-head")
     if args.head_only and args.public_head is None:
@@ -215,7 +221,8 @@ def run(args, rank, nodes, device):
     public_head_sha256 = None
     if args.public_head is not None:
         public_head_sha256 = initialize_public_head(
-            model, data, args.public_head, args.max_length, freeze=args.freeze_intent_head, head_only=args.head_only
+            model, data, args.public_head, args.public_head_max_length,
+            freeze=args.freeze_intent_head, head_only=args.head_only
         )
     parameters = [param for param in model.parameters() if param.requires_grad]
     if nodes > 1:

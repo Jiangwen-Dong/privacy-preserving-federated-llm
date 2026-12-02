@@ -29,6 +29,9 @@ def verify_run(root):
         common = {key: config[key] for key in keys}
         common["lora_rank"] = config.get("lora_rank", 8)
         common["public_head_sha256"] = config.get("public_head_sha256")
+        common["max_length"] = config.get("max_length")
+        common["public_head_max_length"] = config.get("public_head_max_length") or config.get("max_length")
+        common["lr"] = config.get("lr")
         common["freeze_intent_head"] = config.get("freeze_intent_head", False)
         common["head_only"] = config.get("head_only", False)
         common["freeze_lora_a"] = config.get("freeze_lora_a", False)
