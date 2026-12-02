@@ -15,6 +15,12 @@ PUBLIC_SPLITS = ("calibration", "validation", "test")
 
 def audit_partition(root, reference=None):
     benchmark = read_benchmark(root)
+    if benchmark.get("partition_kind") == "company_time":
+        from .cfpb import audit_company_files
+
+        if reference is not None:
+            raise ValueError("Company sites use a fixed temporal partition")
+        return audit_company_files(root)
     classes = len(benchmark["label_names"])
     sizes = benchmark["shard_sizes"]
     if len(sizes) != benchmark["nodes"]:

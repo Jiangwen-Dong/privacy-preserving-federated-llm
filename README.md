@@ -1,10 +1,10 @@
 # Privacy-preserving federated LLM fine-tuning
 
-This project studies whether companies can improve an intent classifier by training together while keeping their records on their own systems. It uses [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) with a frozen backbone, rank-8 LoRA adapters, and a trainable intent head. [Banking77](https://huggingface.co/datasets/PolyAI/banking77) and [CLINC150](https://aclanthology.org/D19-1131/) are public benchmarks. The current results cover intent classification.
+This project studies whether companies can improve an intent classifier by training together while keeping their records on their own systems. It uses [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) with a frozen backbone, rank-8 LoRA adapters, and a trainable intent head. [Banking77](https://huggingface.co/datasets/PolyAI/banking77) and [CLINC150](https://aclanthology.org/D19-1131/) are public benchmarks. A separate public CFPB study classifies complaint narratives by financial product across three named companies.
 
 ## Project status
 
-The locked Banking77 and CLINC150 comparisons support rank-8 one-time averaging as the current utility reference. Classifier-only averaging passed a second-partition efficiency screen and remains a candidate for independent confirmation. Persistent update accounting has passed single-host synthetic fault tests. The next deployment milestone is a public-data rehearsal on three approved hosts.
+The locked Banking77 and CLINC150 comparisons support rank-8 one-time averaging as the current utility reference. Classifier-only averaging passed a second-partition efficiency screen and remains a candidate for independent confirmation. One-time training now reserves each site’s full DP budget before it releases its adapter and verifies the saved model at every site. On CFPB June validation, independent local models outscored both shared variants in the matched seed-43 comparison. The next deployment milestone is a public-data rehearsal on three approved hosts.
 
 The repository tracks source, tests, configuration and this README. Research notes under `docs/`, the project proposal, data and experiment artifacts are stored in the local workspace or on the research server.
 
@@ -62,6 +62,20 @@ Ring minus the prespecified one-time effective average was **−0.002 macro-F1 p
 **CLINC150 classifier-only pilot.** On the same validation partition and three repeats at ε ≈ 1.990, one-time classifier averaging scored 0.64870 macro-F1. The rank-8 effective average scored 0.64882 and the public initialization scored 0.64509. The classifier-only one-time change was −0.012 macro-F1 points, with a mean worst-site change of −0.015 points. Ring payload fell from 64,806,912 to 12,902,400 bytes. Public clipping-only ring fell by 5.10 macro-F1 points, and DP ring fell by 0.18 points. The result motivates a separate efficiency evaluation.
 
 **CLINC150 second-partition efficiency screen.** On partition 43, three paired validation repeats at ε ≈ 1.990 yielded one-time macro-F1 of 0.64873 for classifier-only and 0.64938 for rank 8. The mean differences were −0.065 macro-F1 points and −0.042 worst-site points. All pairs met the prespecified 0.50-point loss tolerance. Training process wall time was 106.9 versus 215.6 seconds by median on the same GPUs. The synthetic one-time central exchange used 2.15 versus 10.80 MB of tensor payload. This screen supports an independent efficiency confirmation.
+
+**Fixed-A validation on CLINC150.** Keeping the same LoRA A at all three sites makes averaging B equivalent to averaging effective updates. On partition 43, three seeds gave mean macro-F1 of 0.65128 for one-time release and 0.65088 for four ring exchanges. Ring minus one-time averaged −0.041 macro-F1 points, with individual changes of +0.020, −0.156 and +0.013. Total sent tensor payload was 5,296,128 bytes for one-time and 31,776,768 for ring. Maximum record-level ε was 1.990 per run and 3.386 across these six releases at δ = 10⁻⁵. [FFA-LoRA](https://proceedings.iclr.cc/paper_files/paper/2024/hash/4e243e95c913b367775d71d7182b99d9-Abstract-Conference.html)
+
+**CFPB company validation.** Each site uses published complaints about one company, with 817 training records for Bank of America, 1,217 for JPMorgan Chase and 864 for Wells Fargo. The three labels are checking or savings account, credit card, and mortgage. April–May 2024 provides training, June provides 1,378 later validation cases and July is held out. The input contains only the published narrative. A separate 150-example sample from other companies in the training period calibrates the public classifier. Data preparation checks the publisher archive checksum, complaint IDs, and normalized templates across sites and splits. [Official archive](https://www.consumerfinance.gov/foia-requests/foia-electronic-reading-room/cfpb-consumer-complaint-database-narratives-archive/)
+
+| June validation method | Seed 42 pooled macro-F1 | Seed 43 pooled macro-F1 | Seed 43 worst-company macro-F1 |
+| --- | ---: | ---: | ---: |
+| Public head | 0.49406 | 0.49406 | 0.44229 |
+| Classifier-only, independent local | — | 0.51494 | 0.46175 |
+| Classifier-only, one-time shared | 0.50237 | 0.51107 | 0.45430 |
+| Rank-8, independent local | — | 0.51427 | 0.46360 |
+| Rank-8, one-time effective mean | 0.49919 | 0.51080 | 0.45094 |
+
+The seed-43 local and shared scores use the same locally trained adapters and holdout cases. The pooled score sums the three confusion matrices before computing macro-F1. Each run used ε ≤ 1.990 at δ = 10⁻⁵. The four releases together cost at most ε = 3.241 in the study journal. For classifier-only minus rank-8, the seed-43 paired day-bootstrap 95% intervals were [−0.520, +0.708] points for pooled macro-F1 and [−0.744, +1.603] for the worst company. Both cross the provisional −0.50-point noninferiority margin. These intervals condition on the two fitted checkpoints and on the June sampling window. July has yet to be scored.
 
 **Transport.** Both aggregators matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The current forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. These timings describe the single-host setup.
 
@@ -224,9 +238,44 @@ python -m fedllm.release_journal runs/release-journal/node-0.sqlite3
 
 The supported accounting scope is a fixed record-level DP mechanism and one locally managed journal for each protected shard and site. The journal pins the accountant version. The optional per-run `--max-epsilon` gate is separate from the cumulative journal cap. A public benchmark run also requires `--partition-audit`. Preserve each enrolled journal across restarts. On synthetic three-rank tests, process exits after reservation and after exchange retained their charges. One site's depleted budget prevented the entire exchange. Cross-host identity, authenticated transport, all-site checkpoint agreement, and auditing of other releases are part of the separate deployment acceptance work.
 
+### Journaled one-time release
+
+Use `--mode one-time` with a release journal, run ID, cumulative cap and run directory. Each site completes the same local optimizer schedule as independent training. Before the first model tensor leaves a site, it reserves all contributing steps. Rank 0 returns the mean classifier, the mean B plus classifier for `--freeze-lora-a`, or the rank-compressed effective LoRA mean for the full adapter. All sites compare the complete adapter digest, save and reload the tensors locally, then confirm the digest before reporting completion. The Gloo coordinator receives individual record-DP updates. This mode reports tensor payload and the time through verification of the saved checkpoint.
+
+```bash
+case_dir="$(mktemp -d)"
+GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=1 python -m torch.distributed.run --standalone --nproc-per-node=3 \
+  -m fedllm --task synthetic --device cpu --mode one-time --freeze-lora-a \
+  --rounds 2 --local-steps 1 --batch-size 4 --max-epsilon 2 --release-max-epsilon 2 \
+  --release-run-id smoke --release-journal "$case_dir/journals" --init-release-journal --run-dir "$case_dir/run"
+python -m fedllm.verify "$case_dir/run"
+python -m fedllm.release_journal "$case_dir/journals/node-0.sqlite3"
+```
+
+Use the installed project for the three-rank reference test and the separate Flower SecAgg+ probe. The latter exercises Flower's masks, quantization and dropout handling on generated vectors in a single process. Its reconstruction threshold is two of three. A deployment requiring all three contributors needs a separate participation rule. [Flower SecAgg+](https://flower.ai/docs/framework/1.23/en/ref-api/flwr.server.workflow.SecAggPlusWorkflow.html)
+
+```bash
+GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=1 python -m torch.distributed.run --standalone --nproc-per-node=3 tests/check_one_time.py
+python tests/check_secagg.py
+python -m fedllm.fixed_a_study --data /path/to/clinc150-43 --audit /path/to/audit-43.json \
+  --head /path/to/public-head --output runs/fixed-a
+```
+
+### Public company benchmark
+
+Use the April–July 2024 ZIP from the CFPB narratives archive. The current search API provides structured fields. Run the full offline audit before staging each site's data. For development, each site needs only its own train and validation files, the public files and the audit. The development runner and interval replay operate on the published benchmark. The former selects idle RTX 3090s and excludes physical GPU 3. For the interval replay, set `CUDA_VISIBLE_DEVICES` to one verified idle GPU. [CFPB release notes](https://cfpb.github.io/api/ccdb/release-notes.html)
+
+```bash
+python -m fedllm.cfpb --archive /path/to/CCDB_Export_6_April_2024_through_July_2024.zip --output runs/cfpb
+python -m fedllm.partition_audit runs/cfpb
+python -m fedllm.cfpb_development --data runs/cfpb --output runs/cfpb-dev
+python -m fedllm.cfpb_development --data runs/cfpb --output runs/cfpb-dev --paired-local
+python -m fedllm.cfpb_uncertainty --data runs/cfpb --study runs/cfpb-dev
+```
+
 ## Next research milestones
 
-1. **Confirm classifier-only efficiency on an independent holdout.** Keep the public head, independent local models and one-time rank-8 effective average as controls. Select the scope and minimum benefit of private training in advance. Freeze the acceptable global and worst-site utility losses and measure the complete one-time exchange at matched privacy. A validation-only comparator can train the classifier and LoRA B with a common frozen A, for which averaging B gives the exact mean adapter update. [FFA-LoRA, ICLR 2024](https://proceedings.iclr.cc/paper_files/paper/2024/hash/4e243e95c913b367775d71d7182b99d9-Abstract-Conference.html)
+1. **Power the independent company evaluation.** Prespecify the minimum useful gain over each company's independent local model, the allowable global and worst-company losses, and the time and transfer savings required. Use development data to assess a longer context window and the number of calendar blocks and minority-class complaints needed before opening an independent holdout.
 2. **Rehearse on three approved hosts.** Verify site permissions, authenticated transport, journal reconciliation and checkpoint recovery on public or synthetic data. Measure wire bytes and round latency, then use them to calibrate scheduling traces.
 
 In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

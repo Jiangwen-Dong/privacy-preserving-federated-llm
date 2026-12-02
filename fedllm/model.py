@@ -15,7 +15,7 @@ from .metrics import classification_scores
 DEFAULT_LORA_RANK = 8
 
 
-def build_model(task, data, device, *, lora_rank=DEFAULT_LORA_RANK):
+def build_model(task, data, device, *, lora_rank=DEFAULT_LORA_RANK, freeze_lora_a=False):
     label_options = {
         "pad_token_id": data.pad_token_id,
         "id2label": dict(enumerate(data.label_names)),
@@ -52,9 +52,11 @@ def build_model(task, data, device, *, lora_rank=DEFAULT_LORA_RANK):
             modules_to_save=["score"],
         ),
     ).to(device)
-    for param in model.parameters():
+    for name, param in model.named_parameters():
         if param.requires_grad:
             param.data = param.data.float()
+            if freeze_lora_a and ".lora_A." in name:
+                param.requires_grad_(False)
     return model
 
 

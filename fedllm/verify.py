@@ -15,6 +15,7 @@ def verify_run(root):
     budgets = {}
     shared_config = None
     reported_maximums = []
+    release_receipt = None
     for path in paths:
         report = json.loads(path.read_text(encoding="utf-8"))
         config, summary = report["config"], report["summary"]
@@ -30,6 +31,8 @@ def verify_run(root):
         common["public_head_sha256"] = config.get("public_head_sha256")
         common["freeze_intent_head"] = config.get("freeze_intent_head", False)
         common["head_only"] = config.get("head_only", False)
+        common["freeze_lora_a"] = config.get("freeze_lora_a", False)
+        common["compare_local"] = config.get("compare_local", False)
         common["release_run_id"] = config.get("release_run_id")
         common["release_max_epsilon"] = config.get("release_max_epsilon")
         common["feature_view"] = config.get("feature_view")
@@ -53,6 +56,19 @@ def verify_run(root):
         if not expected or observed != expected:
             raise ValueError(f"{path}: private step ledger is incomplete or inconsistent")
         ledger.steps = observed[-1][1]
+        if config["mode"] == "one-time":
+            receipt = summary.get("release_receipt") or {}
+            fingerprint = receipt.get("adapter_sha256", "")
+            expected_sends = [0] * (config["rounds"] - 1) + [
+                4 * config["trainable_parameters"] * (config["world_size"] - 1 if node == 0 else 1)]
+            if (not config.get("release_run_id") or receipt.get("run_id") != config["release_run_id"]
+                    or receipt.get("through_step") != ledger.steps or receipt.get("sites") != config["world_size"]
+                    or len(fingerprint) != 64 or any(ch not in "0123456789abcdef" for ch in fingerprint)
+                    or [r["sent_payload_bytes"] for r in report["rounds"]] != expected_sends
+                    or [r["received_payload_bytes"] for r in report["rounds"]] != expected_sends
+                    or (release_receipt is not None and release_receipt != receipt)):
+                raise ValueError(f"{path}: inconsistent one-time release receipt or payload")
+            release_receipt = receipt
         if summary["privacy"] != ledger.evidence() or summary["delta"] != ledger.delta:
             raise ValueError(f"{path}: DP mechanism evidence mismatch")
         epsilon = ledger.epsilon_after(ledger.steps)
@@ -70,6 +86,7 @@ def verify_run(root):
                for value in reported_maximums):
         raise ValueError("Reported federation ε does not equal the maximum node ε")
     return {
+        **({"release_receipt": release_receipt} if release_receipt else {}),
         "per_node_epsilon": budgets,
         "epsilon": maximum,
         "delta": shared_config["delta"],

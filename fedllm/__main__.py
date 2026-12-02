@@ -14,6 +14,7 @@ from time import perf_counter
 import torch
 import torch.distributed as dist
 from torch.nn.utils import parameters_to_vector
+from safetensors.torch import load_file
 
 from .aggregation import aggregate_update, require_same_fingerprint
 from .data import (
@@ -24,7 +25,9 @@ from .data import (
     manifest_digest,
     synthetic_data,
 )
-from .model import DEFAULT_LORA_RANK, build_model, evaluate, train_round
+from .metrics import classification_scores
+from .model import DEFAULT_LORA_RANK, build_model, confusion_matrix, evaluate, train_round
+from .one_time import adapter_digest, release_once
 from .privacy import PrivacyLedger
 from .public_head import initialize_public_head
 from .release_journal import ACCOUNTANT_VERSION, ReleaseJournal
@@ -46,7 +49,7 @@ def positive_float(value):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["local", "central", "ring"], default="ring")
+    parser.add_argument("--mode", choices=["local", "central", "ring", "one-time"], default="ring")
     parser.add_argument("--task", choices=[*BENCHMARKS, "synthetic"], default="banking77")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     parser.add_argument("--rounds", type=positive_int, default=10)
@@ -54,7 +57,7 @@ def parse_args():
     parser.add_argument("--batch-size", type=positive_int, default=32)
     parser.add_argument("--eval-batch-size", type=positive_int, default=64)
     parser.add_argument("--eval-limit", type=positive_int)
-    parser.add_argument("--eval-split", choices=["validation", "test"], default="test")
+    parser.add_argument("--eval-split", choices=["validation", "test"])
     parser.add_argument("--max-length", type=positive_int, default=64)
     parser.add_argument("--lora-rank", type=positive_int, default=DEFAULT_LORA_RANK,
                         help="Trainable adapter rank. LoRA alpha is twice the rank.")
@@ -80,17 +83,24 @@ def parse_args():
     parser.add_argument("--run-dir")
     parser.add_argument("--local-timing", action="store_true",
                         help="Keep timing in per-rank logs instead of reducing it across peers.")
+    parser.add_argument("--compare-local", action="store_true",
+                        help="Compare pre-release local models on published CFPB validation holdouts.")
     parser.add_argument("--data-dir", help="Prepared client shards and public holdout.")
     parser.add_argument("--partition-audit", help="Checksum manifest for a prepared public benchmark.")
     parser.add_argument("--client-id", type=int,
                         help="Select a prepared shard for single-process local training.")
     parser.add_argument("--public-head", help="Directory containing a calibrated public intent head.")
     trainable = parser.add_mutually_exclusive_group()
+    trainable.add_argument("--freeze-lora-a", action="store_true",
+                           help="Keep common LoRA A fixed while adapting B and the classifier.")
     trainable.add_argument("--freeze-intent-head", action="store_true",
                            help="Keep the calibrated intent head fixed during adaptation.")
     trainable.add_argument("--head-only", action="store_true",
                            help="Train only the calibrated intent head and freeze the LoRA adapter.")
     args = parser.parse_args()
+    args.eval_split = args.eval_split or ("validation" if args.task == "cfpb" else "test")
+    if args.compare_local and (args.task != "cfpb" or args.mode != "one-time" or args.eval_split != "validation"):
+        parser.error("--compare-local requires a one-time CFPB public validation run")
     if args.delta >= 1:
         parser.error("--delta must be less than one")
     if not 0 <= args.seed < 2**32:
@@ -113,6 +123,8 @@ def parse_args():
     if args.no_dp and args.max_epsilon is not None:
         parser.error("--max-epsilon requires DP")
     release_settings = (args.release_journal, args.release_run_id, args.release_max_epsilon)
+    if args.mode == "one-time" and (not all(release_settings) or not args.run_dir or args.freeze_intent_head):
+        parser.error("One-time release requires the journal settings, --run-dir and a trainable classifier")
     if any(release_settings) or args.init_release_journal:
         if not all(release_settings) or not args.release_run_id.strip():
             parser.error("Release accounting requires a journal, run ID and cumulative epsilon cap")
@@ -145,7 +157,7 @@ def check_federation(args, data, model, public_head_sha256, partition_audit):
         payload["release_accountant_version"] = ACCOUNTANT_VERSION
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode())
     for name, parameter in model.named_parameters():
-        if parameter.requires_grad:
+        if parameter.requires_grad or ".lora_" in name:
             digest.update(f"{name}:{tuple(parameter.shape)}".encode())
             digest.update(parameter.detach().cpu().contiguous().numpy().tobytes())
     require_same_fingerprint(digest.digest())
@@ -199,7 +211,7 @@ def run(args, rank, nodes, device):
         noise_rng = torch.Generator(device=device)
         noise_rng.seed()
 
-    model = build_model(args.task, data, device, lora_rank=args.lora_rank)
+    model = build_model(args.task, data, device, lora_rank=args.lora_rank, freeze_lora_a=args.freeze_lora_a)
     public_head_sha256 = None
     if args.public_head is not None:
         public_head_sha256 = initialize_public_head(
@@ -241,7 +253,7 @@ def run(args, rank, nodes, device):
             dataset_revision=revision,
         )
         config["partition_seed"] = data.benchmark.get("partition_seed", data.benchmark["seed"])
-        config["partition_alpha"] = data.benchmark["alpha"]
+        config["partition_alpha"] = data.benchmark.get("alpha")
         config["benchmark_sha256"] = manifest_digest(data.benchmark)
         if partition_audit is not None:
             config["partition_audit_sha256"] = manifest_digest(partition_audit)
@@ -251,11 +263,14 @@ def run(args, rank, nodes, device):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     rounds = []
+    receipt = None
+    pre_release_confusion = None
+    repeated = args.mode in ("ring", "central")
     run_start = perf_counter()
 
     for round_no in range(1, args.rounds + 1):
         step_start = perf_counter()
-        if args.mode != "local":
+        if repeated:
             start_vector = parameters_to_vector(parameters).detach()
         clipping = train_round(
             model, parameters, data.train, args, device, sampler, noise_rng, privacy,
@@ -266,7 +281,7 @@ def run(args, rank, nodes, device):
         trained = perf_counter()
 
         payload_bytes = 0
-        if args.mode != "local":
+        if repeated:
             update = (parameters_to_vector(parameters).detach() - start_vector).cpu()
             if journal is not None:
                 reserve_round_update(journal, args.release_run_id, round_no, privacy.steps, update)
@@ -274,6 +289,17 @@ def run(args, rank, nodes, device):
             load_parameters(parameters, start_vector + average.to(device))
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
+        elif args.mode == "one-time" and round_no == args.rounds:
+            if args.compare_local:
+                pre_release_confusion = confusion_matrix(
+                    model, data.test, len(data.label_names), device, args.eval_batch_size, args.eval_limit, args.seed
+                )
+            fingerprint, payload_bytes = release_once(
+                model, head_only=args.head_only, freeze_lora_a=args.freeze_lora_a, rank=rank, nodes=nodes,
+                reserve=lambda vector: reserve_round_update(journal, args.release_run_id, 1, privacy.steps, vector),
+            )
+            receipt = {"run_id": args.release_run_id, "sites": nodes, "through_step": privacy.steps,
+                       "adapter_sha256": fingerprint}
         finished = perf_counter()
         metrics = {
             "round": round_no,
@@ -304,6 +330,11 @@ def run(args, rank, nodes, device):
         "delta": None if args.no_dp else args.delta,
         "privacy": None if privacy is None else privacy.evidence(),
     }
+    if pre_release_confusion is not None:
+        # Only publish after the same local parameters have cleared the one-time release gate.
+        summary["local_before_release"] = classification_scores(pre_release_confusion)
+        dist.all_reduce(pre_release_confusion)
+        summary["pooled_local_before_release"] = classification_scores(pre_release_confusion)
     means = torch.tensor([heldout["accuracy"], heldout["macro_f1"]], dtype=torch.float64)
     maximums = torch.tensor(
         [epsilon or 0] if args.local_timing else [epsilon or 0, total_train_s],
@@ -318,13 +349,20 @@ def run(args, rank, nodes, device):
         max_train_s=None if args.local_timing else maximums[1].item(),
         max_epsilon=None if args.no_dp else maximums[0].item(),
     )
-    print(json.dumps({"event": "summary", "node": rank, **summary}), flush=True)
     if output is not None:
         model.save_pretrained(output / "adapter", save_embedding_layers=False)
+        if receipt is not None:
+            saved = load_file(output / "adapter/adapter_model.safetensors")
+            if adapter_digest(saved) != receipt["adapter_sha256"]:
+                raise ValueError("Saved adapter differs from the exchanged model")
+            require_same_fingerprint(bytes.fromhex(receipt["adapter_sha256"]))
+            summary["release_receipt"] = receipt
+            summary["seconds_to_verified_checkpoint"] = perf_counter() - run_start
         (output / "metrics.json").write_text(
             json.dumps({"config": config, "rounds": rounds, "summary": summary}, indent=2) + "\n",
             encoding="utf-8",
         )
+    print(json.dumps({"event": "summary", "node": rank, **summary}), flush=True)
 
 
 def main():

@@ -29,8 +29,8 @@ def ring_average(update, rank, nodes, round_no):
     return total.div_(nodes)
 
 
-def central_average(update, rank, nodes, round_no):
-    """Gather at rank zero, apply Flower FedAvg, and return the result to peers."""
+def central_average(update, rank, nodes, round_no, *, reducer=None):
+    """Gather at rank zero, apply the reducer and return the result to peers."""
     if rank != 0:
         dist.send(update, dst=0, tag=round_no)
         dist.recv(update, src=0, tag=round_no)
@@ -43,8 +43,12 @@ def central_average(update, rank, nodes, round_no):
     ]
     for request in receives:
         request.wait()
-    [mean] = aggregate([([item.numpy()], 1) for item in [update, *peer_updates]])
-    averaged = torch.from_numpy(mean)
+    vectors = [update, *peer_updates]
+    if reducer is None:
+        [mean] = aggregate([([item.numpy()], 1) for item in vectors])
+        averaged = torch.from_numpy(mean)
+    else:
+        averaged = reducer(vectors)
     sends = [dist.isend(averaged, dst=peer, tag=round_no) for peer in range(1, nodes)]
     for request in sends:
         request.wait()

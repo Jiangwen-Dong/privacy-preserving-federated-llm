@@ -11,20 +11,21 @@ from peft import get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors.torch import load_file
 
 from .data import BENCHMARKS, benchmark_tokenizer, encode_records, manifest_digest, read_benchmark, read_records
+from .one_time import adapter_digest, mean_effective_tensors, mean_tensors
 from .metrics import classification_scores
 from .model import DEFAULT_LORA_RANK, build_model, confusion_matrix
 from .public_head import initialize_public_head
 from .verify import verify_run
 
 
-def checkpoint_tensors(path, reference, stored_count, *, head_only=False):
+def checkpoint_tensors(path, reference, stored_count, *, head_only=False, freeze_lora_a=False):
     stored = load_file(path / "adapter/adapter_model.safetensors")
     if stored.keys() != reference.keys() or sum(weight.numel() for weight in stored.values()) != stored_count:
         raise ValueError(f"Expected the same adapter tensors as in the live model at {path}")
     for key, tensor in stored.items():
         if tensor.shape != reference[key].shape or tensor.dtype != torch.float32 or not tensor.isfinite().all():
             raise ValueError(f"Invalid adapter tensor {key} at {path}")
-        if head_only and ".lora_" in key:
+        if (head_only and ".lora_" in key) or (freeze_lora_a and ".lora_A." in key):
             torch.testing.assert_close(tensor, reference[key].cpu(), rtol=0, atol=0)
     return stored
 
@@ -36,38 +37,6 @@ def install_tensors(model, tensors):
     reloaded = get_peft_model_state_dict(model)
     for key, tensor in tensors.items():
         torch.testing.assert_close(reloaded[key].cpu(), tensor, rtol=0, atol=0)
-
-
-def mean_tensors(checkpoints):
-    return {
-        key: torch.stack([checkpoint[key] for checkpoint in checkpoints]).mean(dim=0)
-        for key in checkpoints[0]
-    }
-
-
-def mean_effective_tensors(checkpoints):
-    """Average LoRA products at equal weight and return factors at the original rank."""
-    averaged = mean_tensors(checkpoints)
-    error_squared = 0.0
-    norm_squared = 0.0
-    for a_key, weight in averaged.items():
-        if not a_key.endswith(".lora_A.weight"):
-            continue
-        b_key = a_key.replace(".lora_A.weight", ".lora_B.weight")
-        rank = weight.shape[0]
-        stacked_b = torch.cat([state[b_key].double() for state in checkpoints], dim=1)
-        stacked_at = torch.cat([state[a_key].double().T for state in checkpoints], dim=1)
-        # Work in the small span of the adapter factors instead of forming a dense update.
-        q_b, r_b = torch.linalg.qr(stacked_b)
-        q_a, r_a = torch.linalg.qr(stacked_at)
-        u, singular, vh = torch.linalg.svd((r_b @ r_a.T) / len(checkpoints), full_matrices=False)
-        root = singular[:rank].sqrt()
-        averaged[b_key] = ((q_b @ u[:, :rank]) * root).to(weight.dtype).contiguous()
-        averaged[a_key] = (root[:, None] * (vh[:rank] @ q_a.T)).to(weight.dtype).contiguous()
-        error_squared += singular[rank:].square().sum().item()
-        norm_squared += singular.square().sum().item()
-    relative_error = math.sqrt(error_squared / norm_squared) if norm_squared else 0.0
-    return averaged, relative_error
 
 
 def site_macro_f1(confusion, label_counts):
@@ -127,17 +96,27 @@ def evaluate_run(args):
     audit = load_replay_audit(args.partition_audit, reports)
     if audit is not None and audit["partition_seed"] != config["partition_seed"]:
         raise ValueError("Public partition audit belongs to a different partition")
-    checksum = None if audit is None else audit["public_sha256"][split]
-    if audit is not None and not isinstance(checksum, str):
-        raise ValueError("Public partition audit is missing the evaluation split checksum")
-    rows = read_records(args.data_dir / f"public/{split}.jsonl", checksum)
     tokenizer = benchmark_tokenizer()
-    test = encode_records(rows, tokenizer, config["max_length"])
+    company_split = benchmark.get("partition_kind") == "company_time"
+    if company_split:
+        if audit is None or manifest_digest(audit) != benchmark["audit_sha256"]:
+            raise ValueError("Company replay requires the prepared audit")
+        shards = [report["config"]["shard_id"] for report in reports]
+        site_sets = [encode_records(read_records(args.data_dir / f"node-{site}/{split}.jsonl",
+                                                 audit["site_split_sha256"][split][site]),
+                                    tokenizer, config["max_length"]) for site in shards]
+    else:
+        checksum = None if audit is None else audit["public_sha256"][split]
+        if audit is not None and not isinstance(checksum, str):
+            raise ValueError("Public partition audit is missing the evaluation split checksum")
+        rows = read_records(args.data_dir / f"public/{split}.jsonl", checksum)
+        test = encode_records(rows, tokenizer, config["max_length"])
     device = torch.device(args.device)
     torch.manual_seed(config["seed"])
     data = SimpleNamespace(label_names=benchmark["label_names"], pad_token_id=tokenizer.pad_token_id,
                            benchmark=benchmark)
-    model = build_model(task, data, device, lora_rank=config.get("lora_rank", DEFAULT_LORA_RANK))
+    freeze_a = config.get("freeze_lora_a", False)
+    model = build_model(task, data, device, lora_rank=config.get("lora_rank", DEFAULT_LORA_RANK), freeze_lora_a=freeze_a)
     head_only = config.get("head_only", False)
     head_digest = initialize_public_head(model, data, args.public_head, config["max_length"], head_only=head_only)
     if head_digest != config["public_head_sha256"]:
@@ -147,13 +126,22 @@ def evaluate_run(args):
         raise ValueError("Checkpoint trainable parameter count differs from the replay model")
     stored_count = sum(weight.numel() for weight in reference.values())
     checkpoints = [
-        checkpoint_tensors(path.parent, reference, stored_count, head_only=head_only) for path in paths
+        checkpoint_tensors(path.parent, reference, stored_count, head_only=head_only, freeze_lora_a=freeze_a) for path in paths
     ]
+    if config["mode"] == "one-time":
+        for state, report in zip(checkpoints, reports, strict=True):
+            if adapter_digest(state) != report["summary"]["release_receipt"]["adapter_sha256"]:
+                raise ValueError("Checkpoint differs from the confirmed one-time release")
     classes = len(data.label_names)
     counts = None if audit is None else replay_label_counts(audit, benchmark, reports)
 
     def score(tensors, sites):
         install_tensors(model, tensors)
+        if company_split:
+            matrices = [confusion_matrix(model, site_sets[site], classes, device, config["eval_batch_size"],
+                                         None, config["seed"]) for site in sites]
+            return {**classification_scores(torch.stack(matrices).sum(dim=0)),
+                    "site_macro_f1": [classification_scores(matrix)["macro_f1"] for matrix in matrices]}
         confusion = confusion_matrix(model, test, classes, device, config["eval_batch_size"], None, config["seed"])
         result = classification_scores(confusion)
         if counts is not None:
@@ -171,11 +159,12 @@ def evaluate_run(args):
     if config["mode"] == "local":
         scores = [score(weights, [rank]) for rank, weights in enumerate(checkpoints)]
         average = mean_tensors(checkpoints)
-        if head_only:
-            average.update({key: value for key, value in checkpoints[0].items() if ".lora_" in key})
+        if head_only or freeze_a:
+            frozen = ".lora_" if head_only else ".lora_A."
+            average.update({key: value for key, value in checkpoints[0].items() if frozen in key})
         result.update(clients=scores, one_time_average=score(average, range(len(paths))))
         if getattr(args, "effective_average", False):
-            if head_only:
+            if head_only or freeze_a:
                 result["one_time_effective_average"] = result["one_time_average"]
                 result["effective_average_relative_error"] = 0.0
             else:
@@ -192,7 +181,10 @@ def evaluate_run(args):
         result.update(shared=shared, max_peer_difference=maximum_difference)
         scores = [shared]
         if check_logged_scores:
-            scores.extend(score(peer, ()) for peer in checkpoints[1:])
+            if company_split:
+                scores = [score(peer, [rank]) for rank, peer in enumerate(checkpoints)]
+            else:
+                scores.extend(score(peer, ()) for peer in checkpoints[1:])
     if check_logged_scores:
         for observed, report in zip(scores, reports, strict=True):
             for key in ("macro_f1", "accuracy"):

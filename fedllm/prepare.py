@@ -74,7 +74,8 @@ def load_clinc150(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--task", choices=BENCHMARKS, default="banking77")
+    parser.add_argument("--task", choices=("banking77", "clinc150"), default="banking77",
+                        help="Use python -m fedllm.cfpb to prepare the official company archive.")
     parser.add_argument("--clinc-source", type=Path, help="Pinned publisher data_full.json for CLINC150.")
     parser.add_argument("--nodes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)

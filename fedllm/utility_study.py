@@ -41,13 +41,14 @@ def idle_cards():
     }
 
 
-def choose_cards(count, *, up_to=False):
+def choose_cards(count, *, up_to=False, allowed=None):
     waiting = False
     while True:
         first = idle_cards()
         time.sleep(1)
         second = idle_cards()
-        selected = [(index, first[index]) for index in sorted(first) if first[index] == second.get(index)]
+        selected = [(index, first[index]) for index in sorted(first)
+                    if first[index] == second.get(index) and (allowed is None or index in allowed)]
         if len(selected) >= count or (selected and up_to):
             return selected[:count]
         if not waiting:
@@ -59,7 +60,9 @@ def choose_cards(count, *, up_to=False):
 def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12,
               lr=0.001, clip=1.0, sigma=1.0, cap=2, seed=42, split="validation",
               control=None, devices=None, public_head=None, freeze_intent_head=False,
-              local_timing=False, task="banking77", lora_rank=None, head_only=False, partition_audit=None):
+              local_timing=False, task="banking77", lora_rank=None, head_only=False, partition_audit=None,
+              freeze_lora_a=False, release_journal=None, cumulative_cap=None,
+              init_journal=False, max_length=64, compare_local=False):
     if devices is None:
         devices = choose_cards(nodes)
     indices = [index for index, _ in devices]
@@ -73,6 +76,7 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
         "--device", "cuda", "--mode", mode, "--seed", str(seed),
         "--rounds", "4", "--local-steps", str(steps), "--batch-size", str(batch),
         "--eval-batch-size", "32", "--eval-split", split, "--lr", str(lr), "--clip", str(clip),
+        "--max-length", str(max_length),
     ]
     if nodes == 1:
         command += ["--client-id", "2"]
@@ -86,8 +90,17 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
         command += ["--lora-rank", str(lora_rank)]
     if head_only:
         command += ["--head-only"]
+    if freeze_lora_a:
+        command += ["--freeze-lora-a"]
+    if release_journal is not None:
+        command += ["--release-journal", str(release_journal), "--release-run-id", name,
+                    "--release-max-epsilon", str(cumulative_cap)]
+        if init_journal:
+            command.append("--init-release-journal")
     if local_timing:
         command += ["--local-timing"]
+    if compare_local:
+        command.append("--compare-local")
     if control is None:
         command += ["--noise-multiplier", str(sigma), "--max-epsilon", str(cap), "--delta", str(DELTA)]
     else:
@@ -117,8 +130,12 @@ def collect_trial(root, name, indices):
     split = config["eval_split"]
     summaries = [report["summary"] for report in reports]
     benchmark = read_benchmark(Path(config["data_dir"]), config["task"])
-    expected_examples = benchmark[f"{split}_records"]
-    if any(summary["eval_examples"] != expected_examples for summary in summaries):
+    if benchmark.get("partition_kind") == "company_time":
+        audit = json.loads(Path(config["partition_audit"]).read_text())
+        expected = [sum(audit["site_split_label_counts"][split][report["config"]["shard_id"]]) for report in reports]
+    else:
+        expected = [benchmark[f"{split}_records"]] * len(reports)
+    if [summary["eval_examples"] for summary in summaries] != expected:
         raise ValueError(f"{name} has an unexpected evaluation count")
     privacy = None if config["no_dp"] else verify_run(output)
     control = None
