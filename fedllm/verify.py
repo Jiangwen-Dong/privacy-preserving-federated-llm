@@ -35,6 +35,7 @@ def verify_run(root):
         common["feature_view"] = config.get("feature_view")
         common["public_basis_sha256"] = config.get("public_basis_sha256")
         common["benchmark_sha256"] = config.get("benchmark_sha256")
+        common["partition_audit_sha256"] = config.get("partition_audit_sha256")
         if shared_config is None:
             shared_config = common
         elif common != shared_config:

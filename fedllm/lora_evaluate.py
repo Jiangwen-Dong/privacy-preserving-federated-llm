@@ -1,7 +1,6 @@
 """Verify saved LoRA checkpoints and evaluate their public-holdout scores."""
 
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -11,7 +10,7 @@ import torch
 from peft import get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors.torch import load_file
 
-from .data import BENCHMARKS, benchmark_tokenizer, encode_records, read_benchmark, read_records
+from .data import BENCHMARKS, benchmark_tokenizer, encode_records, manifest_digest, read_benchmark, read_records
 from .metrics import classification_scores
 from .model import DEFAULT_LORA_RANK, build_model, confusion_matrix
 from .public_head import initialize_public_head
@@ -83,6 +82,29 @@ def site_macro_f1(confusion, label_counts):
     return (2 * weighted.diag()[present] / denominator[present]).mean().item()
 
 
+def load_replay_audit(path, reports):
+    digests = {report["config"].get("partition_audit_sha256") for report in reports}
+    if len(digests) != 1:
+        raise ValueError("Client reports disagree on the training partition audit")
+    expected = digests.pop()
+    audit = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+    if expected is not None and (audit is None or manifest_digest(audit) != expected):
+        raise ValueError("Replay requires the same partition audit used during training")
+    return audit
+
+
+def replay_label_counts(audit, benchmark, reports):
+    counts = torch.tensor(audit["label_counts"])
+    shard_sizes = benchmark["shard_sizes"]
+    if (counts.shape != (len(shard_sizes), len(benchmark["label_names"]))
+            or counts.sum(dim=1).tolist() != shard_sizes or (counts < 0).any()):
+        raise ValueError("Expected one public label histogram per benchmark shard")
+    shards = [report["config"].get("shard_id", report["config"]["node"]) for report in reports]
+    if len(set(shards)) != len(shards) or any(shard < 0 or shard >= len(shard_sizes) for shard in shards):
+        raise ValueError("Checkpoint shard IDs must refer to distinct benchmark shards")
+    return counts[shards]
+
+
 def evaluate_run(args):
     paths = sorted(args.run_dir.glob("node-*/metrics.json"), key=lambda path: int(path.parent.name[5:]))
     if not paths:
@@ -96,18 +118,20 @@ def evaluate_run(args):
         raise ValueError("Missing client checkpoints")
     privacy = None if config["no_dp"] else verify_run(args.run_dir)
     benchmark = read_benchmark(args.data_dir, task)
-    digest = hashlib.sha256(json.dumps(benchmark, sort_keys=True).encode()).hexdigest()
+    digest = manifest_digest(benchmark)
     if config.get("benchmark_sha256", digest) != digest:
         raise ValueError("Checkpoint benchmark differs from the requested public split")
     if config.get("partition_seed") != benchmark.get("partition_seed", benchmark["seed"]):
         raise ValueError("Checkpoint partition seed differs from the requested partition")
-    tokenizer = benchmark_tokenizer()
     split = args.split or config["eval_split"]
-    audit = None if args.partition_audit is None else json.loads(args.partition_audit.read_text())
+    audit = load_replay_audit(args.partition_audit, reports)
     if audit is not None and audit["partition_seed"] != config["partition_seed"]:
         raise ValueError("Public partition audit belongs to a different partition")
     checksum = None if audit is None else audit["public_sha256"][split]
+    if audit is not None and not isinstance(checksum, str):
+        raise ValueError("Public partition audit is missing the evaluation split checksum")
     rows = read_records(args.data_dir / f"public/{split}.jsonl", checksum)
+    tokenizer = benchmark_tokenizer()
     test = encode_records(rows, tokenizer, config["max_length"])
     device = torch.device(args.device)
     torch.manual_seed(config["seed"])
@@ -126,10 +150,7 @@ def evaluate_run(args):
         checkpoint_tensors(path.parent, reference, stored_count, head_only=head_only) for path in paths
     ]
     classes = len(data.label_names)
-    counts = None if audit is None else torch.tensor(audit["label_counts"])
-    if counts is not None and (counts.shape != (len(paths), classes)
-                               or counts.sum(dim=1).tolist() != benchmark["shard_sizes"]):
-        raise ValueError("Expected one public label histogram per site")
+    counts = None if audit is None else replay_label_counts(audit, benchmark, reports)
 
     def score(tensors, sites):
         install_tensors(model, tensors)
@@ -140,6 +161,7 @@ def evaluate_run(args):
         return result
 
     result = {"mode": config["mode"], "split": split, "privacy": privacy,
+              "training_partition_audit_sha256": config.get("partition_audit_sha256"),
               "seed": config["seed"], "partition_seed": config["partition_seed"]}
     if getattr(args, "score_public_head", False):
         result["public_head"] = score({key: weight.cpu().clone() for key, weight in reference.items()},

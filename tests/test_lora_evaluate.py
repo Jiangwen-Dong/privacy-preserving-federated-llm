@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,15 +6,44 @@ from pathlib import Path
 import torch
 from peft import get_peft_model_state_dict
 
-from fedllm.data import synthetic_data
+from fedllm.data import manifest_digest, synthetic_data
 from fedllm.lora_evaluate import (
-    checkpoint_tensors, install_tensors, mean_effective_tensors, mean_tensors, site_macro_f1,
+    checkpoint_tensors, install_tensors, load_replay_audit, mean_effective_tensors, mean_tensors,
+    replay_label_counts, site_macro_f1,
 )
 from fedllm.model import build_model
 from fedllm.public_head import head_weight
 
 
 class LoraEvaluateTests(unittest.TestCase):
+    def test_replay_requires_the_training_audit_and_accepts_legacy_reports(self):
+        audit = {"partition_seed": 42, "label_counts": [[3, 1], [1, 3]]}
+        report = {"config": {"partition_audit_sha256": manifest_digest(audit)}}
+        legacy = {"config": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            path.write_text(json.dumps(dict(reversed(list(audit.items()))), indent=4))
+            self.assertEqual(load_replay_audit(path, [report, report]), audit)
+            self.assertEqual(load_replay_audit(path, [legacy]), audit)
+            self.assertIsNone(load_replay_audit(None, [legacy]))
+            with self.assertRaisesRegex(ValueError, "same partition audit"):
+                load_replay_audit(None, [report])
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                load_replay_audit(path, [legacy, report])
+            path.write_text(json.dumps({**audit, "label_counts": [[2, 2], [1, 3]]}))
+            with self.assertRaisesRegex(ValueError, "same partition audit"):
+                load_replay_audit(path, [report])
+
+    def test_standalone_replay_selects_the_trained_shard(self):
+        audit = {"label_counts": [[4, 1], [2, 3], [1, 4]]}
+        benchmark = {"shard_sizes": [5, 5, 5], "label_names": ["first", "second"]}
+        report = {"config": {"node": 0, "shard_id": 2}}
+        self.assertEqual(replay_label_counts(audit, benchmark, [report]).tolist(), [[1, 4]])
+        legacy = [{"config": {"node": rank}} for rank in range(3)]
+        self.assertEqual(replay_label_counts(audit, benchmark, legacy).tolist(), audit["label_counts"])
+        with self.assertRaisesRegex(ValueError, "distinct benchmark shards"):
+            replay_label_counts(audit, benchmark, [report, report])
+
     def test_one_time_average_reloads_the_saved_trainable_tensors(self):
         model = build_model("synthetic", synthetic_data(0, 42, 8), torch.device("cpu"))
         expected = {key: value.clone() for key, value in get_peft_model_state_dict(model).items()}

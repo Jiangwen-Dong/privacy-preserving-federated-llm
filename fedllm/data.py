@@ -29,6 +29,11 @@ class TaskData:
     benchmark: dict | None = None
 
 
+def manifest_digest(manifest):
+    """Hash the JSON contents independently of formatting and key order."""
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
 def read_benchmark(root, task=None):
     benchmark = json.loads((root / "public/benchmark.json").read_text(encoding="utf-8"))
     identity = (benchmark.get("dataset", DATASET_ID), benchmark["dataset_revision"])

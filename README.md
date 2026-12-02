@@ -138,6 +138,7 @@ python -m fedllm.partition_audit runs/banking77-42 > runs/banking77-audit.json
 python -m fedllm.public_head --data-dir runs/banking77-42 --output runs/banking77-head
 
 recipe=(--task banking77 --data-dir runs/banking77-42 --public-head runs/banking77-head
+        --partition-audit runs/banking77-audit.json
         --eval-split validation --eval-batch-size 32 --seed 42 --rounds 4
         --local-steps 3 --batch-size 128 --lr 0.0002 --clip 1
         --noise-multiplier 1.21240234375 --delta 1e-5 --max-epsilon 2 --local-timing)
@@ -154,6 +155,8 @@ python -m fedllm.lora_evaluate --run-dir runs/banking77-local \
 ```
 
 Use fresh output directories for another run. The multiplier above applies to the stated partition and schedule. Recalibrate it when changing shard sizes, batch size, or step count. Each run saves `node-N/metrics.json` and `node-N/adapter/`. The local evaluator returns individual scores and the original one-time factor-average baseline. Add `--effective-average` to also score an equal-weight mean of effective LoRA updates compressed to the original rank. The evaluator uses the public holdout and saved adapters.
+
+New runs with `--partition-audit` save a digest of the complete audit in each site's report. Replay requires the matching audit, including the label counts used to estimate site scores. A single-site local run with `--client-id` uses that shard's histogram at replay. For older reports, the evaluator returns a null `training_partition_audit_sha256`. Their audit provenance must be checked against the original study records.
 
 ### Locked CLINC150 confirmation
 
@@ -223,7 +226,7 @@ The supported accounting scope is a fixed record-level DP mechanism and one loca
 
 ## Next research milestones
 
-1. **Confirm classifier-only efficiency on an independent holdout.** Freeze the recipe and baseline, set the maximum acceptable loss in global and worst-site utility, and measure the complete one-time exchange at matched privacy.
+1. **Confirm classifier-only efficiency on an independent holdout.** Keep the public head, independent local models and one-time rank-8 effective average as controls. Select the scope and minimum benefit of private training in advance. Freeze the acceptable global and worst-site utility losses and measure the complete one-time exchange at matched privacy. A validation-only comparator can train the classifier and LoRA B with a common frozen A, for which averaging B gives the exact mean adapter update. [FFA-LoRA, ICLR 2024](https://proceedings.iclr.cc/paper_files/paper/2024/hash/4e243e95c913b367775d71d7182b99d9-Abstract-Conference.html)
 2. **Rehearse on three approved hosts.** Verify site permissions, authenticated transport, journal reconciliation and checkpoint recovery on public or synthetic data. Measure wire bytes and round latency, then use them to calibrate scheduling traces.
 
 In the local research workspace, `docs/progress.md` records the validation matrix and decision criteria. `docs/project-delivery-roadmap.md` tracks the four work packages.

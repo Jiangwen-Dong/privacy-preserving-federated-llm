@@ -21,6 +21,7 @@ from .data import (
     MODEL_ID,
     MODEL_REVISION,
     load_client_data,
+    manifest_digest,
     synthetic_data,
 )
 from .model import DEFAULT_LORA_RANK, build_model, evaluate, train_round
@@ -241,9 +242,9 @@ def run(args, rank, nodes, device):
         )
         config["partition_seed"] = data.benchmark.get("partition_seed", data.benchmark["seed"])
         config["partition_alpha"] = data.benchmark["alpha"]
-        config["benchmark_sha256"] = hashlib.sha256(
-            json.dumps(data.benchmark, sort_keys=True).encode()
-        ).hexdigest()
+        config["benchmark_sha256"] = manifest_digest(data.benchmark)
+        if partition_audit is not None:
+            config["partition_audit_sha256"] = manifest_digest(partition_audit)
     print(json.dumps({"event": "config", **config}), flush=True)
     if nodes > 1:
         dist.barrier()
