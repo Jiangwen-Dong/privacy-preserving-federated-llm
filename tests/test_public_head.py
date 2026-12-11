@@ -10,7 +10,7 @@ import torch
 from safetensors.torch import save
 
 from fedllm.__main__ import check_federation, parse_args
-from fedllm.data import DATASET_REVISION, load_public_calibration, read_client_records, synthetic_data
+from fedllm.data import DATASET_REVISION, MODEL_ID, load_public_calibration, read_client_records, synthetic_data
 from fedllm.model import build_model
 from fedllm.partition_audit import audit_partition
 from fedllm.public_head import (
@@ -35,7 +35,7 @@ class PublicHeadTests(unittest.TestCase):
     def test_federation_fingerprint_includes_the_audit_contents(self):
         model = torch.nn.Linear(1, 1)
         data = SimpleNamespace(benchmark={"seed": 42})
-        args = SimpleNamespace(partition_audit="/site/audit.json")
+        args = SimpleNamespace(partition_audit="/site/audit.json", model=MODEL_ID)
         audit = {"shard_sha256": ["first", "second"]}
         with patch("fedllm.__main__.require_same_fingerprint") as fingerprint:
             check_federation(args, data, model, "head", audit)
@@ -85,12 +85,15 @@ class PublicHeadTests(unittest.TestCase):
                 "calibration_sha256": digest,
             }
             (public / "benchmark.json").write_text(json.dumps(benchmark))
-            with patch("fedllm.data.encode_benchmark", side_effect=lambda *values: values):
-                fit, holdout, manifest, size = load_public_calibration(root, 64)
+            with patch("fedllm.data.encode_benchmark", side_effect=lambda *values, model_id: (*values, model_id)):
+                fit, holdout, manifest, size, model_id = load_public_calibration(
+                    root, 64, model_id="Qwen/Qwen2.5-1.5B-Instruct"
+                )
             self.assertEqual(fit, [{"text": "calibration", "label": 0}])
             self.assertEqual(holdout, [{"text": "validation", "label": 1}])
             self.assertEqual(manifest, benchmark)
             self.assertEqual(size, 64)
+            self.assertEqual(model_id, "Qwen/Qwen2.5-1.5B-Instruct")
             (public / "calibration.jsonl").write_bytes(calibration.replace(b"calibration", b"changed"))
             with self.assertRaisesRegex(ValueError, "checksum"):
                 load_public_calibration(root, 64)

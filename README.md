@@ -196,6 +196,23 @@ python -m fedllm.clinc_confirmation \
 
 The source directory contains `clinc150-source.json`, prepared `clinc150-42/`, `clinc150-43/` and `clinc150-44/` partitions, the calibrated head under `clinc-pilot/public-head/`, and recorded controls under `clinc-pilot/` and `clinc-privacy-curve/`. With the recorded pilot artifacts, the default matrix includes eight matching prior DP runs. Use `--fresh` to retrain all DP arms. Both variants reuse the public-control checkpoints. Check `protocol.json`, `validation-summary.json` and `test-summary.json` in the output directory.
 
+### Three-site CLINC150 demonstration
+
+From a pinned Git checkout on the RTX 3090 server, set `study` to the prepared CLINC150 study directory. The demonstration uses the public validation split and selects three idle cards. Use a fresh output directory for the new demonstration.
+
+```bash
+python -m fedllm.partition_audit "$study/clinc150-42" > audit-42.json
+GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=1 python -m fedllm.midcheck \
+    --data-dir "$study/clinc150-42" --partition-audit audit-42.json \
+    --public-head "$study/clinc-pilot/public-head" --output runs/clinc150-demo \
+    --run-id clinc150-p42-s42-ring
+PYTHONPATH=. python tests/check_midcheck_failures.py --output runs/clinc150-fault-checks
+```
+
+The launcher writes `verified.json` after all three privacy ledgers, persistent journals and saved checkpoints pass verification. The report gives the checkpoint checksum, measurements and one public intent prediction. Each new release on the same records counts toward cumulative privacy loss. Use the existing journal for an enrolled scope.
+
+For the larger-model screen, calibrate a separate public head with `fedllm.public_head --model Qwen/Qwen2.5-1.5B-Instruct` and pass the same model ID to `fedllm.midcheck`. Use `--mode one-time` for matched one-time runs. The head and replay check the pinned model revision.
+
 ### Rank comparison on CLINC150 validation
 
 Pass the same prepared study directory and the rank-8 confirmation output directory. The pilot matches local DP, ring DP and public clipping-only ring across three seeds on partition 42. It checks both one-time baselines and writes the per-seed differences and replication decision to `summary.json`.
