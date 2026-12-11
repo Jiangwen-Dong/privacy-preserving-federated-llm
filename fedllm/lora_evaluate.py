@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 from .data import BENCHMARKS, benchmark_tokenizer, encode_records, manifest_digest, read_benchmark, read_records
 from .one_time import adapter_digest, mean_effective_tensors, mean_tensors
 from .metrics import classification_scores
-from .model import DEFAULT_LORA_RANK, build_model, confusion_matrix
+from .model import DEFAULT_LORA_RANK, build_model, confusion_matrix, logits
 from .public_head import initialize_public_head
 from .verify import verify_run
 
@@ -98,6 +98,9 @@ def evaluate_run(args):
         raise ValueError("Public partition audit belongs to a different partition")
     tokenizer = benchmark_tokenizer()
     company_split = benchmark.get("partition_kind") == "company_time"
+    public_example = getattr(args, "public_example", False)
+    if public_example and (task not in {"banking77", "clinc150"} or config["mode"] == "local"):
+        raise ValueError("The public example requires a shared Banking77 or CLINC150 model")
     if company_split:
         if audit is None or manifest_digest(audit) != benchmark["audit_sha256"]:
             raise ValueError("Company replay requires the prepared audit")
@@ -196,6 +199,15 @@ def evaluate_run(args):
                         f"Rank {rank} reloaded {key} ({observed[key]:.9f}) differs from "
                         f"its logged score ({expected:.9f})"
                     )
+    if public_example:
+        install_tensors(model, checkpoints[0])
+        ids, mask, target = test[:1]
+        with torch.no_grad():
+            prediction = logits(model, ids, mask, device).argmax(dim=-1).item()
+        result["public_example"] = {
+            "text": rows[0]["text"], "expected": data.label_names[target.item()],
+            "predicted": data.label_names[prediction],
+        }
     return result
 
 
@@ -210,6 +222,8 @@ def main():
                         help="Also score an equal-weight effective LoRA mean compressed to the original rank.")
     parser.add_argument("--score-public-head", action="store_true",
                         help="Also score the public initialization before installing any trained adapter.")
+    parser.add_argument("--public-example", action="store_true",
+                        help="Report one prediction from a public Banking77 or CLINC150 holdout.")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
     print(json.dumps(evaluate_run(args), indent=2))
