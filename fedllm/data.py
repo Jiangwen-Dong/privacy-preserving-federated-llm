@@ -11,6 +11,10 @@ from .cfpb import ARCHIVE_SHA256
 
 MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
 MODEL_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
+MODEL_REVISIONS = {
+    MODEL_ID: MODEL_REVISION,
+    "Qwen/Qwen2.5-1.5B-Instruct": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+}
 DATASET_ID = "PolyAI/banking77"
 DATASET_REVISION = "1846984189f2bc0ac51c6fc3a600fa9e1714e0c6"
 CLINC150_ID = "clinc/oos-eval"
@@ -84,10 +88,10 @@ def read_client_records(data_dir, rank, nodes, eval_split="test", *, task=None, 
     return train, evaluation, benchmark
 
 
-def benchmark_tokenizer():
+def benchmark_tokenizer(model_id=MODEL_ID):
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=MODEL_REVISIONS[model_id])
     tokenizer.padding_side = "right"
     return tokenizer
 
@@ -106,8 +110,8 @@ def encode_records(records, tokenizer, max_length):
     )
 
 
-def encode_benchmark(train, evaluation, benchmark, max_length):
-    tokenizer = benchmark_tokenizer()
+def encode_benchmark(train, evaluation, benchmark, max_length, *, model_id=MODEL_ID):
+    tokenizer = benchmark_tokenizer(model_id)
     return TaskData(
         encode_records(train, tokenizer, max_length),
         encode_records(evaluation, tokenizer, max_length),
@@ -117,20 +121,20 @@ def encode_benchmark(train, evaluation, benchmark, max_length):
     )
 
 
-def load_client_data(data_dir, rank, nodes, max_length, eval_split, *, task, partition_audit=None):
+def load_client_data(data_dir, rank, nodes, max_length, eval_split, *, task, partition_audit=None, model_id=MODEL_ID):
     train, evaluation, benchmark = read_client_records(data_dir, rank, nodes, eval_split, task=task,
                                                        partition_audit=partition_audit)
-    return encode_benchmark(train, evaluation, benchmark, max_length)
+    return encode_benchmark(train, evaluation, benchmark, max_length, model_id=model_id)
 
 
-def load_public_calibration(data_dir, max_length):
+def load_public_calibration(data_dir, max_length, *, model_id=MODEL_ID):
     root = Path(data_dir)
     benchmark = read_benchmark(root)
     if not benchmark.get("calibration_records"):
         raise ValueError("Prepare the benchmark with a disjoint public calibration split")
     calibration = read_records(root / "public/calibration.jsonl", benchmark["calibration_sha256"])
     validation = read_records(root / "public/validation.jsonl", benchmark.get("validation_sha256"))
-    return encode_benchmark(calibration, validation, benchmark, max_length)
+    return encode_benchmark(calibration, validation, benchmark, max_length, model_id=model_id)
 
 
 def synthetic_data(rank, seed, max_length):

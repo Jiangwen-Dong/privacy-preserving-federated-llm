@@ -27,6 +27,8 @@ def verify_run(root):
         keys = ("world_size", "task", "mode", "seed", "rounds", "local_steps",
                 "batch_size", "clip", "noise_multiplier", "delta", "max_epsilon")
         common = {key: config[key] for key in keys}
+        common["model"] = config.get("model")
+        common["model_revision"] = config.get("model_revision")
         common["lora_rank"] = config.get("lora_rank", 8)
         common["public_head_sha256"] = config.get("public_head_sha256")
         common["max_length"] = config.get("max_length")

@@ -9,13 +9,13 @@ from transformers import (
     Qwen2ForSequenceClassification,
 )
 
-from .data import MODEL_ID, MODEL_REVISION
+from .data import MODEL_ID, MODEL_REVISIONS
 from .metrics import classification_scores
 
 DEFAULT_LORA_RANK = 8
 
 
-def build_model(task, data, device, *, lora_rank=DEFAULT_LORA_RANK, freeze_lora_a=False):
+def build_model(task, data, device, *, lora_rank=DEFAULT_LORA_RANK, freeze_lora_a=False, model_id=MODEL_ID):
     label_options = {
         "pad_token_id": data.pad_token_id,
         "id2label": dict(enumerate(data.label_names)),
@@ -36,8 +36,8 @@ def build_model(task, data, device, *, lora_rank=DEFAULT_LORA_RANK, freeze_lora_
         base = Qwen2ForSequenceClassification(config)
     else:
         base = AutoModelForSequenceClassification.from_pretrained(
-            MODEL_ID,
-            revision=MODEL_REVISION,
+            model_id,
+            revision=MODEL_REVISIONS[model_id],
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
             use_safetensors=True,
             **label_options,

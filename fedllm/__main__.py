@@ -20,7 +20,7 @@ from .aggregation import aggregate_update, require_same_fingerprint
 from .data import (
     BENCHMARKS,
     MODEL_ID,
-    MODEL_REVISION,
+    MODEL_REVISIONS,
     load_client_data,
     manifest_digest,
     synthetic_data,
@@ -51,6 +51,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["local", "central", "ring", "one-time"], default="ring")
     parser.add_argument("--task", choices=[*BENCHMARKS, "synthetic"], default="banking77")
+    parser.add_argument("--model", choices=MODEL_REVISIONS, default=MODEL_ID)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     parser.add_argument("--rounds", type=positive_int, default=10)
     parser.add_argument("--local-steps", type=positive_int, default=20)
@@ -113,6 +114,8 @@ def parse_args():
         parser.error("--client-id and --eval-split validation require a prepared benchmark")
     if args.task == "synthetic" and args.partition_audit is not None:
         parser.error("--partition-audit requires a prepared benchmark")
+    if args.task == "synthetic" and args.model != MODEL_ID:
+        parser.error("The synthetic task uses its built-in tiny model")
     if args.client_id is not None and args.client_id < 0:
         parser.error("--client-id must be nonnegative")
     if args.public_head is not None and args.task == "synthetic":
@@ -155,7 +158,7 @@ def check_federation(args, data, model, public_head_sha256, partition_audit):
     paths = {"data_dir", "run_dir", "public_head", "partition_audit", "release_journal", "init_release_journal"}
     shared_args = {key: value for key, value in vars(args).items() if key not in paths}
     payload = {
-        "args": shared_args, "benchmark": data.benchmark, "model_revision": MODEL_REVISION,
+        "args": shared_args, "benchmark": data.benchmark, "model_revision": MODEL_REVISIONS[args.model],
         "public_head_sha256": public_head_sha256,
         "partition_audit": partition_audit,
     }
@@ -195,7 +198,7 @@ def run(args, rank, nodes, device):
     if args.task in BENCHMARKS:
         expected_nodes = nodes if args.client_id is None else None
         data = load_client_data(args.data_dir, shard, expected_nodes, args.max_length,
-                                args.eval_split, task=args.task, partition_audit=partition_audit)
+                                args.eval_split, task=args.task, partition_audit=partition_audit, model_id=args.model)
     else:
         data = synthetic_data(rank, args.seed, args.max_length)
     if args.batch_size > len(data.train):
@@ -217,12 +220,13 @@ def run(args, rank, nodes, device):
         noise_rng = torch.Generator(device=device)
         noise_rng.seed()
 
-    model = build_model(args.task, data, device, lora_rank=args.lora_rank, freeze_lora_a=args.freeze_lora_a)
+    model = build_model(args.task, data, device, lora_rank=args.lora_rank, freeze_lora_a=args.freeze_lora_a,
+                        model_id=args.model)
     public_head_sha256 = None
     if args.public_head is not None:
         public_head_sha256 = initialize_public_head(
             model, data, args.public_head, args.public_head_max_length,
-            freeze=args.freeze_intent_head, head_only=args.head_only
+            freeze=args.freeze_intent_head, head_only=args.head_only, model_id=args.model,
         )
     parameters = [param for param in model.parameters() if param.requires_grad]
     if nodes > 1:
@@ -254,8 +258,8 @@ def run(args, rank, nodes, device):
     if args.task in BENCHMARKS:
         dataset, revision = BENCHMARKS[args.task]
         config.update(
-            model=MODEL_ID,
-            model_revision=MODEL_REVISION,
+            model=args.model,
+            model_revision=MODEL_REVISIONS[args.model],
             dataset=dataset,
             dataset_revision=revision,
         )

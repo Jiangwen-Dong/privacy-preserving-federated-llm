@@ -11,6 +11,7 @@ from pathlib import Path
 from time import perf_counter
 
 from .clinc_confirmation import RECIPE
+from .data import MODEL_ID, MODEL_REVISIONS
 from .partition_audit import audit_partition
 from .release_journal import reconcile
 from .residual_head import calibrate_noise
@@ -47,7 +48,7 @@ def run(args):
             clip=RECIPE["clip"], max_length=RECIPE["max_length"], seed=args.seed,
             sigma=sigma, devices=devices, public_head=args.public_head,
             partition_audit=args.partition_audit, release_journal=journal_root,
-            cumulative_cap=args.cumulative_cap, init_journal=enroll,
+            cumulative_cap=args.cumulative_cap, init_journal=enroll, model_id=args.model,
         )
         # Keep replay on one of the same GPUs without importing CUDA into the launcher.
         replay_command = [
@@ -72,6 +73,7 @@ def run(args):
             checkpoint_sha256 = hashlib.file_digest(file, "sha256").hexdigest()
         write_report(root / "verified.json", {
             "status": "verified", "revision": revision, "run_id": args.run_id,
+            "model": args.model, "model_revision": MODEL_REVISIONS[args.model],
             "checkpoint": str(checkpoint.relative_to(root)),
             "checkpoint_sha256": checkpoint_sha256,
             "physical_gpu_uuids": [uuid for _, uuid in devices],
@@ -91,6 +93,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--mode", choices=("ring", "one-time"), default="ring")
+    parser.add_argument("--model", choices=MODEL_REVISIONS, default=MODEL_ID)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--journal-dir", type=Path)
     parser.add_argument("--cumulative-cap", type=float, default=2)

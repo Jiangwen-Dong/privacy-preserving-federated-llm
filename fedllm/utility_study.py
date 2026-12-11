@@ -62,7 +62,7 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
               control=None, devices=None, public_head=None, freeze_intent_head=False,
               local_timing=False, task="banking77", lora_rank=None, head_only=False, partition_audit=None,
               freeze_lora_a=False, release_journal=None, cumulative_cap=None,
-              init_journal=False, max_length=64, compare_local=False, public_head_max_length=None):
+              init_journal=False, max_length=64, compare_local=False, public_head_max_length=None, model_id=None):
     if devices is None:
         devices = choose_cards(nodes)
     indices = [index for index, _ in devices]
@@ -80,6 +80,8 @@ def run_trial(data_dir, root, name, *, mode="local", nodes=1, batch=32, steps=12
     ]
     if nodes == 1:
         command += ["--client-id", "2"]
+    if model_id is not None:
+        command += ["--model", model_id]
     if public_head is not None:
         command += ["--public-head", str(public_head)]
     if public_head_max_length is not None:

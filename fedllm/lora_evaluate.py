@@ -10,7 +10,10 @@ import torch
 from peft import get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors.torch import load_file
 
-from .data import BENCHMARKS, benchmark_tokenizer, encode_records, manifest_digest, read_benchmark, read_records
+from .data import (
+    BENCHMARKS, MODEL_ID, MODEL_REVISIONS, benchmark_tokenizer, encode_records, manifest_digest, read_benchmark,
+    read_records,
+)
 from .one_time import adapter_digest, mean_effective_tensors, mean_tensors
 from .metrics import classification_scores
 from .model import DEFAULT_LORA_RANK, build_model, confusion_matrix, logits
@@ -96,7 +99,11 @@ def evaluate_run(args):
     audit = load_replay_audit(args.partition_audit, reports)
     if audit is not None and audit["partition_seed"] != config["partition_seed"]:
         raise ValueError("Public partition audit belongs to a different partition")
-    tokenizer = benchmark_tokenizer()
+    model_id = config.get("model", MODEL_ID)
+    revision = MODEL_REVISIONS.get(model_id)
+    if revision is None or config.get("model_revision", revision) != revision:
+        raise ValueError("The checkpoint model revision is not supported by this evaluator")
+    tokenizer = benchmark_tokenizer(model_id)
     company_split = benchmark.get("partition_kind") == "company_time"
     public_example = getattr(args, "public_example", False)
     if public_example and (task not in {"banking77", "clinc150"} or config["mode"] == "local"):
@@ -119,10 +126,12 @@ def evaluate_run(args):
     data = SimpleNamespace(label_names=benchmark["label_names"], pad_token_id=tokenizer.pad_token_id,
                            benchmark=benchmark)
     freeze_a = config.get("freeze_lora_a", False)
-    model = build_model(task, data, device, lora_rank=config.get("lora_rank", DEFAULT_LORA_RANK), freeze_lora_a=freeze_a)
+    model = build_model(task, data, device, lora_rank=config.get("lora_rank", DEFAULT_LORA_RANK), freeze_lora_a=freeze_a,
+                        model_id=model_id)
     head_only = config.get("head_only", False)
     calibration_length = config.get("public_head_max_length") or config["max_length"]
-    head_digest = initialize_public_head(model, data, args.public_head, calibration_length, head_only=head_only)
+    head_digest = initialize_public_head(model, data, args.public_head, calibration_length, head_only=head_only,
+                                         model_id=model_id)
     if head_digest != config["public_head_sha256"]:
         raise ValueError("Run and public initialization differ")
     reference = get_peft_model_state_dict(model)

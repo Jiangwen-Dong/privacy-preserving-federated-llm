@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load, save_file
 
-from .data import MODEL_ID, MODEL_REVISION, load_public_calibration
+from .data import MODEL_ID, MODEL_REVISIONS, load_public_calibration
 from .model import build_model, evaluate, logits
 
 HEAD_FILENAME = "intent-head.safetensors"
@@ -22,10 +22,10 @@ def head_weight(model):
     return model.get_base_model().score.modules_to_save["default"].weight
 
 
-def provenance(data, max_length):
+def provenance(data, max_length, *, model_id=MODEL_ID):
     return {
-        "model": MODEL_ID,
-        "model_revision": MODEL_REVISION,
+        "model": model_id,
+        "model_revision": MODEL_REVISIONS[model_id],
         "dataset_revision": data.benchmark["dataset_revision"],
         "calibration_sha256": data.benchmark["calibration_sha256"],
         "label_names": data.label_names,
@@ -34,10 +34,10 @@ def provenance(data, max_length):
 
 
 @torch.no_grad()
-def initialize_public_head(model, data, directory, max_length, *, freeze=False, head_only=False):
+def initialize_public_head(model, data, directory, max_length, *, freeze=False, head_only=False, model_id=MODEL_ID):
     root = Path(directory)
     manifest = json.loads((root / REPORT_FILENAME).read_text(encoding="utf-8"))
-    if manifest["provenance"] != provenance(data, max_length):
+    if manifest["provenance"] != provenance(data, max_length, model_id=model_id):
         raise ValueError("Public intent head provenance does not match the model and prepared split")
     payload = (root / HEAD_FILENAME).read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
@@ -59,8 +59,9 @@ def initialize_public_head(model, data, directory, max_length, *, freeze=False, 
 
 def calibrate(args, device):
     torch.manual_seed(args.seed)
-    data = load_public_calibration(args.data_dir, args.max_length)
-    model = build_model("intent", data, device)
+    model_id = getattr(args, "model", MODEL_ID)
+    data = load_public_calibration(args.data_dir, args.max_length, model_id=model_id)
+    model = build_model("intent", data, device, model_id=model_id)
     model.requires_grad_(False)
     weight = head_weight(model).requires_grad_(True)
     model.eval()
@@ -85,7 +86,7 @@ def calibrate(args, device):
     path = args.output / HEAD_FILENAME
     save_file({"weight": weight.detach().cpu().contiguous()}, path)
     report = {
-        "provenance": provenance(data, args.max_length),
+        "provenance": provenance(data, args.max_length, model_id=model_id),
         "head_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "calibration_examples": len(data.train),
         "training": {"epochs": args.epochs, "lr": args.lr, "batch_size": args.batch_size,
@@ -99,6 +100,7 @@ def calibrate(args, device):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=MODEL_REVISIONS, default=MODEL_ID)
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
