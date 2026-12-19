@@ -1,12 +1,14 @@
 # Privacy-preserving federated LLM fine-tuning
 
-This project studies whether companies can improve an intent classifier by training together while keeping their records on their own systems. It uses [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) with a frozen backbone, rank-8 LoRA adapters, and a trainable intent head. [Banking77](https://huggingface.co/datasets/PolyAI/banking77) and [CLINC150](https://aclanthology.org/D19-1131/) are public benchmarks. A separate public CFPB study classifies complaint narratives by financial product across three named companies.
+This project studies whether organizations can improve request routing by training together while keeping their records on site. The classifier uses a calibrated intent head. The [generative study](#generative-routing-with-sft-and-rl) trains the language model to produce a complete intent name. Both use frozen Qwen2.5-Instruct backbones and rank-8 LoRA. [Banking77](https://huggingface.co/datasets/PolyAI/banking77) and [CLINC150](https://aclanthology.org/D19-1131/) are public benchmarks. A separate public CFPB study classifies complaint narratives by financial product across three named companies.
 
 ## Project status
 
 The locked Banking77 and CLINC150 comparisons support rank-8 one-time averaging as the current utility reference. Classifier-only averaging passed a second-partition efficiency screen and remains a candidate for independent confirmation. One-time training now reserves each site’s full DP budget before it releases its adapter and verifies the saved model at every site. On CFPB June validation, independent local models outscored both shared variants in the matched seed-43 comparison. The next deployment milestone is a public-data rehearsal on three approved hosts.
 
 The repository tracks source, tests, configuration and this README. Research notes under `docs/`, the project proposal, data and experiment artifacts are stored in the local workspace or on the research server.
+
+The current generative experiment compares [0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct) and [1.5B](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) on English intent routing. Its validation results are separate from the locked classifier comparisons below. All sites in these studies are logical processes on one host. Use only public or synthetic data.
 
 ## Three companies as local training nodes
 
@@ -90,7 +92,7 @@ Both options missed the prespecified worst-company gate, which requires a mean g
 
 At seed 43 on the same three RTX 3090s, moving from 256/256 to 512/512 increased training process wall time from 45.7 to 51.4 seconds and peak allocated memory from 1.23 to 1.51 GiB. Both sent 43,008 tensor bytes. On a separate idle RTX 3090, scoring all 1,378 pretokenized cases took a median of 6.23 seconds at 256 and 12.17 seconds at 512 over four timed passes per length, using the public head and batch 32. The six releases now compose to a maximum record-level ε of 3.893 at δ = 10⁻⁵ under the enrolled cap of 4. Evaluating these released models on published holdouts incurs no further training charge.
 
-**Transport.** Both aggregators matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The current forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. These timings describe the single-host setup.
+**Transport.** The original forwarding ring and central reducer matched the direct mean with synthetic FP32 vectors at 3, 5, and 8 logical clients on one host. The forwarding ring sent 1.5× the aggregate tensor bytes of central averaging at three clients and 4× at eight. With a simulated 20 ms delay at one of eight ranks, p95 round time was 55.5 ms for ring and 48.8 ms for central. The additional `chunked-ring` mode reduces and redistributes equal padded blocks. For `n` ranks and `d` FP32 parameters, each rank sends `8 × (n − 1) × ceil(d / n)` bytes per exchange. Peers can observe individual noised chunks.
 
 ## Evaluation metrics and gates
 
@@ -128,14 +130,14 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
-### Three nodes on one CPU host
+### Three nodes on the research server CPU
 
-This example runs the full ring protocol with a tiny Qwen configuration and generated data. The data and model weights are generated locally.
+This example runs the full ring protocol with a tiny Qwen configuration and generated data. Run tests, analysis and experiments on the RTX 3090 server. Use the local checkout for code changes.
 
 ```bash
 smoke_dir="$(mktemp -d)"
 port="${MASTER_PORT:-29500}"
-# Use lo on Linux and lo0 on macOS. Choose a free local port if needed.
+# Use the loopback interface and a free port on the research server.
 export GLOO_SOCKET_IFNAME=lo
 
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 python -m torch.distributed.run \
@@ -212,6 +214,62 @@ PYTHONPATH=. python tests/check_midcheck_failures.py --output runs/clinc150-faul
 The launcher writes `verified.json` after all three privacy ledgers, persistent journals and saved checkpoints pass verification. The report gives the checkpoint checksum, measurements and one public intent prediction. Each new release on the same records counts toward cumulative privacy loss. Use the existing journal for an enrolled scope.
 
 For the larger-model screen, calibrate a separate public head with `fedllm.public_head --model Qwen/Qwen2.5-1.5B-Instruct` and pass the same model ID to `fedllm.midcheck`. Use `--mode one-time` for matched one-time runs. The head and replay check the pinned model revision.
+
+### Generative routing with SFT and RL
+
+A public adapter learns to write the intent name and end token from ten calibration examples per intent. Each site fixes the public A matrices and updates B. This lets one-time averaging recover the exact average of the effective LoRA updates. The baseline supervised loss (SFT) covers the answer tokens. [RLOO](https://arxiv.org/abs/2402.14740) samples four responses per prompt and rewards an exact answer. Each trajectory's baseline uses the other three responses to that prompt. The hybrid uses SFT for two rounds and RLOO for two. All arms clip the combined gradient of one prompt once and add one Gaussian vector per local step.
+
+The 64-slot plan covers two tasks, two model sizes, three or six sites, matched-volume label skew, unequal volumes, tighter privacy, a reduced update space and a one-time communication control. Each run draws 4,608 training prompts. Matching prompt counts and privacy steps leaves compute costs different. The primary decoder is unrestricted greedy generation. Evaluate constrained greedy and four-beam decoding separately using the same public labels. Score the worst site under fixed reference weights and report native weights separately.
+
+Run these commands from a pinned checkout on the research server. Set **BANK** and **CLINC** to the audited three-shard reference directories and **CLINC_SOURCE** to the publisher's [pinned CLINC file](https://github.com/clinc/oos-eval/blob/828f8093932c8fe6ca7936c3d2e52903b1c523de/data/data_full.json). The server needs cached model weights for both sizes. The launcher checks idle RTX 3090s by UUID, excludes physical GPU 3 and waits when capacity is unavailable. Each job gets its own device locks.
+
+```bash
+set -euo pipefail
+umask 077
+export HF_HUB_OFFLINE=1 GLOO_SOCKET_IFNAME=lo CUDA_VISIBLE_DEVICES=""
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+export FEDLLM_REVISION="$(git rev-parse HEAD)"
+root="$(mktemp -d "$HOME/fedllm-routing.XXXXXXXX")"
+echo "$root"
+python -m fedllm.routing_data --source "$BANK" --task banking77 --output "$root/data/banking77" \
+  --expected-audit 40217f4f7fb841c82550dc1d2d1dd0d7a4af1603e4f9b8a70027ae7fc7241c66
+python -m fedllm.routing_data --source "$CLINC" --task clinc150 --output "$root/data/clinc150" \
+  --expected-audit 13ac684f885fd50066a9b6558ea076a4e905641caa902c3a2a073614e46a04ec
+for size in 0.5B 1.5B; do
+  for task in banking77 clinc150; do
+    name="$task-$size"
+    options=(--task "$task" --model "Qwen/Qwen2.5-$size-Instruct" --reference "$root/data/$task/reference")
+    python -m fedllm.idle_run fedllm.public_sft "${options[@]}" --output "$root/warm/$name"
+    python -m fedllm.idle_run fedllm.routing_eval "${options[@]}" \
+      --warm "$root/warm/$name" --output "$root/baseline/$name"
+  done
+done
+inputs=(--data "$root/data" --warm "$root/warm")
+python -m fedllm.routing_plan "${inputs[@]}" --output "$root/campaign"
+python -m fedllm.routing_campaign "${inputs[@]}" --campaign "$root/campaign"
+python -m fedllm.routing_postprocess --root "$root"
+python -m fedllm.routing_audit --root "$root" --output "$root/privacy.json"
+python -m fedllm.routing_analysis --root "$root" --output "$root/analysis" --with-beam --draws 4000
+```
+
+Use an existing campaign directory to continue a run. Verified slots are skipped. Completed training can be replayed. Interrupted training retains its charges and blocks automatic resending. For a limited rehearsal add `--only banking77-sft-42 clinc150-sft-42` to the campaign command and `--partial` to both analysis commands. The complete plan remains precharged. To evaluate a different execution policy in a separately budgeted study, set `--rollout-prompts 32` **at planning time** for shared prompt prefill and larger generation batches. Gradient microbatches stay at four prompts. The original matrix uses the default execution policy.
+
+The plan caps the sum of worst-site Rényi costs across its slots at an ε of 2 after conversion at δ = 10⁻⁵. Prior runs on overlapping records count separately toward any project-wide total. This simulation treats partition decisions, counts, calibration, validation and audit commitments as fixed public inputs. Clipping bounds a record's contribution. It provides no aggregate-only visibility or customer-level guarantee. The GPU random number generator and finite-precision implementation need review before confidential use.
+
+**Offline demonstration.** Export a verified model after beam evaluation. Keep the source evidence internal. Transfer only the two regular files under `bundle/` and provide the expected manifest digest through a trusted channel. The receiving process also needs the pinned public backbone and tokenizer. A checksum detects accidental changes when its expected value is trusted. It supplies no sender authentication.
+
+```bash
+id=clinc150-sft-42
+out="$root/demo/$id"
+python -m fedllm.idle_run fedllm.routing_service export --root "$root" --run-id "$id" \
+  --clinc-source "$CLINC_SOURCE" --output "$out"
+digest="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' "$out/evidence.json")"
+printf '%s\n' '{"text":"How can I change my PIN?"}' '{"text":""}' | \
+  python -m fedllm.idle_run fedllm.routing_service predict \
+    --bundle "$out/bundle" --manifest-sha256 "$digest"
+```
+
+The process returns a canonical intent or a review request. Its confidence heuristic uses a clean half of validation for the cutoff and the remaining half for a coverage check. Evaluate typo, cross-corpus and irrelevant-request sensitivity with `fedllm.routing_stress` on the same model. The separate `fedllm.routing_repair` ablation operates on public fixtures only. The demonstration performs no financial operations.
 
 ### Rank comparison on CLINC150 validation
 

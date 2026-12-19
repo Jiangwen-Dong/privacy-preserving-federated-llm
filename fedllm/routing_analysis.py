@@ -14,7 +14,7 @@ from .data import manifest_digest, read_benchmark, read_records
 from .partition_audit import audit_partition
 from .routing_data import KINDS, TASKS, pool_digest, write_json
 from .routing_eval import score_predictions
-from .routing_plan import REFERENCE_AUDITS, composition, open_plan, schedule, settings
+from .routing_plan import REFERENCE_AUDITS, build_plan, composition, open_plan, schedule, settings
 from .routing_robustness import support_subset
 from .routing_verify import verify_evidence
 
@@ -63,11 +63,13 @@ def resampled_scores(labels, prediction, indices, site_counts):
     return np.column_stack((f1, correct.mean(1), valid.mean(1), np.min(sites, axis=0)))
 
 
-def bootstrap(labels, vectors, site_counts, *, draws=4000, seed=20261220):
+def bootstrap(labels, vectors, site_counts, *, draws=4000, seed=20261220, independent_repeats=False):
     """Pointwise percentile intervals conditional on a partition and public adapter.
 
     Sample the same repeat IDs and validation rows across methods. Resample within
     each class once per draw, shared across all model repetitions and all methods.
+    For sensitivity, resample repeats independently between training arms while
+    keeping all decoders of a given checkpoint paired.
     """
     if not vectors or draws < 1:
         raise ValueError("Expected predictions and positive draws")
@@ -77,20 +79,27 @@ def bootstrap(labels, vectors, site_counts, *, draws=4000, seed=20261220):
     if any(np.asarray(v).shape != (len(v), len(labels)) for v in vectors.values()):
         raise ValueError("Validation example counts disagree")
     rng = np.random.default_rng(seed)
+    repeat_rng = np.random.default_rng(seed + 1)
     result = {key: np.empty((draws, len(METRICS))) for key in vectors}
     for start in range(0, draws, 64):
         count = min(64, draws - start)
         resampled = stratified_indices(labels, site_counts.shape[1], rng, count)
         positions = rng.integers(repeats, size=(count, repeats))
+        choices = {}
         for key, group in vectors.items():
+            if independent_repeats:
+                arm = key.split("/", 1)[0]
+                if arm not in choices:
+                    choices[arm] = repeat_rng.integers(repeats, size=(count, repeats))
+                positions = choices[arm]
             scores = np.stack([resampled_scores(labels, vector, resampled, site_counts) for vector in group], axis=1)
             result[key][start:start+count] = (scores[:, 0] if len(group) == 1 else
                                               scores[np.arange(count)[:, None], positions].mean(axis=1))
     return result
 
 
-def intervals(labels, vectors, site_counts, means, draws):
-    estimates = bootstrap(labels, vectors, site_counts, draws=draws)
+def intervals(labels, vectors, site_counts, means, draws, *, independent_repeats=False):
+    estimates = bootstrap(labels, vectors, site_counts, draws=draws, independent_repeats=independent_repeats)
     comparisons = {}
     pairs = [(f"{a}/{mode}", f"{b}/{mode}") for a, b in CONTRASTS for mode in ("raw", "beam4")]
     pairs += [(f"{arm}/{a}", f"{arm}/{b}") for arm in ("public", "sft", "rloo", "hybrid", "once", "columns")
@@ -104,6 +113,24 @@ def intervals(labels, vectors, site_counts, means, draws):
             name: {"points": (means[first][name] - means[second][name]) * 100,
                    "lower": float(low[i]), "upper": float(high[i])} for i, name in enumerate(METRICS)}
     return comparisons
+
+
+def timings(directory, trial):
+    """Summarize the slowest rank in each round without adding durations across sites."""
+    nodes = len(trial["sizes"])
+    exit_status = json.loads((directory / "training-exit.json").read_text())
+    if exit_status["exit_code"] != 0 or not 0 < exit_status["seconds_including_queue"] < math.inf:
+        raise ValueError("Missing successful training exit or elapsed time")
+    rounds = [json.loads((directory / f"node-{node}/metrics.json").read_text())["rounds"] for node in range(nodes)]
+    if any(len(records) != trial["rounds"] for records in rounds):
+        raise ValueError("Missing round")
+    for records in rounds:
+        for row in records:
+            if (not 0 < row["train_s"] < math.inf or not 0 <= row["aggregation_s"] < math.inf
+                    or not math.isclose(row["round_s"], row["train_s"] + row["aggregation_s"], abs_tol=1e-6)):
+                raise ValueError("Inconsistent round durations")
+    maxima = [max(row["round_s"] for row in group) for group in zip(*rounds, strict=True)]
+    return {"max_rank_round_s": maxima, "training_launch_s_including_queue": exit_status["seconds_including_queue"]}
 
 
 def checked_sources(root, task):
@@ -164,7 +191,8 @@ def collect(root, plan, task, partial, beam=False):
             if mode != "raw" and scored["validity"] != 1.:
                 raise ValueError("Invalid constrained answer")
             summary = {**metadata, "task": task, "arm": arm, "decoder": mode,
-                       **{key: scored[key] for key in (*METRICS, "native_worst", "examples")}}
+                       **{key: scored[key] for key in (*METRICS, "native_worst", "examples",
+                                                       "reference_sites", "native_sites")}}
             if task == "banking77":
                 summary["support_subset"] = support_subset(labels, prediction, names)
             entries.append(summary)
@@ -202,6 +230,8 @@ def collect(root, plan, task, partial, beam=False):
                 or live["prediction_sha256"] != receipt["scores"]["raw"]["prediction_sha256"]):
             raise ValueError(f"Evidence changed since replay at {directory}")
         metadata = {"run_id": trial["run_id"], "repeat": trial["seed"], "sites": len(trial["sizes"]),
+                    "distribution": trial["kind"], "rollout_prompts": trial.get("rollout_prompts", 0),
+                    **timings(directory, trial),
                     "epsilon": proof["privacy"]["epsilon"], "per_site_epsilon": proof["privacy"]["per_node_epsilon"],
                     "journal_reservations": sum(x["reservations"] for x in proof["journals"]),
                     "site_steps": sum(x["charged_steps"] for x in proof["journals"]),
@@ -222,6 +252,12 @@ def summarize(entries):
         values = {field: float(np.mean([r[field] for r in group])) for field in fields if field in group[0]}
         values["repeats"] = len(group)
         values["macro_f1_sd"] = float(np.std([r["macro_f1"] for r in group], ddof=1)) if len(group) > 1 else None
+        if "max_rank_round_s" in group[0]:
+            times = [t for r in group for t in r["max_rank_round_s"]]
+            values.update(median_round_s=float(np.median(times)), p95_round_s=float(np.quantile(times, .95)),
+                          observed_rounds=len(times),
+                          mean_training_launch_s_including_queue=float(np.mean(
+                              [r["training_launch_s_including_queue"] for r in group])))
         if "support_subset" in group[0]:
             values["support_subset"] = {k: float(np.mean([r["support_subset"][k] for r in group]))
                                         for k in group[0]["support_subset"]}
@@ -238,6 +274,9 @@ def main():
     parser.add_argument("--with-beam", action="store_true", help="Verify the inference-only width-four comparison")
     args = parser.parse_args()
     plan = open_plan(args.root / "campaign")
+    width = max(t.get("rollout_prompts", 0) for t in plan["trials"])
+    if plan != build_plan(args.root / "data", args.root / "warm", rollout_prompts=width):
+        raise ValueError("Input identity or calibrated schedule differs from the precommitted plan")
     bound = composition(plan["trials"])
     if (not math.isclose(bound, plan["planned_epsilon"], rel_tol=1e-10)
             or [(t["task"], t["arm"], t["seed"]) for t in plan["trials"]] != list(schedule())):
@@ -251,7 +290,9 @@ def main():
         print(f"Checked {task} with {sum(e['decoder'] == 'raw' for e in entries)-2} completed training runs", flush=True)
         eligible = {k: v for k, v in vectors.items() if k.startswith("public/") or len(v) == 3}
         contrasts = intervals(labels, eligible, weights, means, args.draws)
-        result["tasks"][task] = {"pool_sha256": identity, "means": means, "contrasts": contrasts}
+        sensitivity = intervals(labels, eligible, weights, means, args.draws, independent_repeats=True)
+        result["tasks"][task] = {"pool_sha256": identity, "means": means, "contrasts": contrasts,
+                                 "independent_repeat_sensitivity": sensitivity}
         runs.extend(entries)
     private = [r for r in runs if r["repeat"] is not None and r["decoder"] == "raw"]
     completed = {r["run_id"] for r in private}

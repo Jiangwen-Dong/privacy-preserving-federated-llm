@@ -17,13 +17,15 @@ def main():
         inputs = torch.arange(nodes * 7, dtype=torch.float32).reshape(nodes, 7) / 13
         expected = inputs.mean(dim=0)
         payload_size = inputs[rank].numel() * inputs[rank].element_size()
-        for round_no, mode in enumerate(("local", "ring", "central"), start=1):
+        for round_no, mode in enumerate(("local", "ring", "central", "chunked-ring"), start=1):
             result, payload = aggregate_update(inputs[rank].clone(), mode, rank, nodes, round_no)
             torch.testing.assert_close(
                 result, inputs[rank] if mode == "local" else expected, rtol=1e-6, atol=1e-7
             )
             if mode == "local":
                 expected_payload = 0
+            elif mode == "chunked-ring":
+                expected_payload = 8 * (nodes - 1) * ((inputs.shape[1] + nodes - 1) // nodes)
             else:
                 expected_payload = payload_size * (nodes - 1 if mode == "ring" or rank == 0 else 1)
             assert payload == expected_payload
