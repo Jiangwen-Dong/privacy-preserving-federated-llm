@@ -181,6 +181,26 @@ def evaluate(evaluator, root, task, variant, run_id, digest, publisher, measure)
     return result
 
 
+def load_reference(root, task, size, run_id):
+    variant = f"{task}-{size}"
+    model = MODEL_ID if size == "0.5B" else LARGE
+    source = root / "data" / task / "reference"
+    evaluator = Evaluation(source, task, model, root / "warm" / variant, torch.device("cuda", 0))
+    digest = evaluator.public["adapter_sha256"]
+    if run_id != "public":
+        folder = root / "campaign" / run_id
+        trial, plan = find_trial(root / "campaign", run_id)
+        if trial["warm"] != variant or trial["kind"] != "reference" or trial["public_adapter_sha256"] != digest:
+            raise ValueError("Unexpected training source")
+        proof, _ = verify_evidence(folder, trial, plan, evaluator.audit)
+        state = load_file(folder / "node-0/adapter/adapter_model.safetensors")
+        digest = adapter_digest(state)
+        if proof["adapter_sha256"] != digest:
+            raise ValueError("Changed serving adapter")
+        evaluator.install(state)
+    return evaluator, variant, digest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -192,22 +212,7 @@ def main():
     args = parser.parse_args()
     devices = check_devices(1)
     task, root = args.task, args.root
-    variant = f"{task}-{args.size}"
-    model = MODEL_ID if args.size == "0.5B" else LARGE
-    source = root / "data" / task / "reference"
-    evaluator = Evaluation(source, task, model, root / "warm" / variant, torch.device("cuda", 0))
-    digest = evaluator.public["adapter_sha256"]
-    if args.run_id != "public":
-        folder = root / "campaign" / args.run_id
-        trial, plan = find_trial(root / "campaign", args.run_id)
-        if trial["warm"] != variant or trial["kind"] != "reference" or trial["public_adapter_sha256"] != digest:
-            raise ValueError("Unexpected training source")
-        proof, _ = verify_evidence(folder, trial, plan, evaluator.audit)
-        state = load_file(folder / "node-0/adapter/adapter_model.safetensors")
-        digest = adapter_digest(state)
-        if proof["adapter_sha256"] != digest:
-            raise ValueError("Changed serving adapter")
-        evaluator.install(state)
+    evaluator, variant, digest = load_reference(root, task, args.size, args.run_id)
     result = evaluate(evaluator, root, task, variant, args.run_id, digest, args.clinc_source, args.measure)
     report = {"variant": variant, "run_id": args.run_id, "gpu_uuids": devices, "adapter_sha256": digest, **result}
     output = root / "stress"
