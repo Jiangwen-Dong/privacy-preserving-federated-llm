@@ -332,6 +332,27 @@ PYTHONPATH=.:tests python -m fedllm.idle_run check_public_continuation \
   --root "$root" --task banking77 --size 1.5B --output "$root/public-continuation"
 ```
 
+**Matched public schedule.** The optional diagnostic below puts the same ten public examples per intent at each worker. It matches the 0.5B ring's update count, batch size, AdamW resets, clipping and communication. For each public repeat, compare SFT and RLOO with just clipping or with the reference noise scale. Batches and random streams are paired across these conditions. Public pools are smaller, shared across workers and repeatedly sampled. These deterministic controls offer no privacy guarantee. Their seeds are for this public diagnostic only.
+
+```bash
+study="$(mktemp -d "$HOME/fedllm-public-check.XXXXXXXX")"
+export PYTHONPATH="$PWD:$PWD/tests"
+python -m check_public_schedule --stage-from "$root" --root "$study/inputs"
+for task in banking77 clinc150; do
+  for repeat in 42 43 44; do
+    for objective in sft rloo; do
+      for condition in clip noise; do
+        python -m fedllm.idle_run --nodes 3 check_public_schedule --root "$study/inputs" \
+          --output "$study/results" --task "$task" --repeat "$repeat" \
+          --objective "$objective" --condition "$condition"
+      done
+    done
+  done
+done
+```
+
+The isolated copy accepts only the public plan, audited calibration and validation inputs and public adapters. The output directory stays separate. Do not substitute confidential examples or infer a privacy cost from this simulation.
+
 ### Rank comparison on CLINC150 validation
 
 Pass the same prepared study directory and the rank-8 confirmation output directory. The pilot matches local DP, ring DP and public clipping-only ring across three seeds on partition 42. It checks both one-time baselines and writes the per-seed differences and replication decision to `summary.json`.
