@@ -10,9 +10,8 @@ from safetensors.torch import load_file
 from .causal import RoutingCodec, build_generator, predict, routing_scores
 from .data import MODEL_REVISIONS, manifest_digest, read_benchmark, read_records
 from .idle_run import check_devices
-from .lora_evaluate import install_tensors
 from .one_time import adapter_digest
-from .public_sft import check_weights, load_start
+from .public_sft import install_generator, load_start
 from .routing_data import TASKS, write_json
 
 
@@ -44,11 +43,10 @@ class Evaluation:
         self.start = load_file(warm / "adapter.safetensors")
 
     def install(self, weights):
-        check_weights(self.model, weights)
         for name, tensor in self.start.items():
             if ".lora_A." in name and not torch.equal(weights[name], tensor):
                 raise ValueError("Frozen public LoRA A changed")
-        install_tensors(self.model, weights)
+        install_generator(self.model, weights)
 
     def evaluate(self, output, native, *, modes=("raw", "constrained")):
         scores = {}

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from peft import LoraConfig, TaskType, get_peft_model
+from peft import LoraConfig, TaskType, get_peft_model, get_peft_model_state_dict
 from torch import nn
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
@@ -11,6 +11,7 @@ from fedllm.causal import (IntentTrie, decode, intent_ids, policy_losses, positi
                            rloo_advantages, routing_scores, supervised_losses)
 from fedllm.prompt_dp import AdapterSpace, PromptGradients, clip_and_sum, set_private_gradient, trainable_linears
 from fedllm.privacy import PrivacyLedger
+from fedllm.public_sft import install_generator
 from fedllm.routing_data import pool_digest, redistribute
 
 
@@ -41,6 +42,18 @@ class CausalTests(unittest.TestCase):
             labels = inputs.clone()
             labels[:, :len(prompt)] = -100
             torch.testing.assert_close(losses[i], model(input_ids=inputs, labels=labels).loss)
+
+    def test_complete_replica_loads_exact_parameters_without_tensor_parallel_helpers(self):
+        model = tiny_model()
+        state = {k: torch.randn_like(v) for k, v in get_peft_model_state_dict(
+            model, save_embedding_layers=False).items()}
+        with patch("torch.distributed.is_initialized", return_value=True):
+            install_generator(model, state)
+        for k, v in get_peft_model_state_dict(model, save_embedding_layers=False).items():
+            self.assertTrue(torch.equal(v, state[k]))
+        state.pop(next(iter(state)))
+        with self.assertRaises(ValueError):
+            install_generator(model, state)
 
     def test_cached_greedy_matches_uncached_actions_through_eos(self):
         model = tiny_model()

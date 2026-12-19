@@ -13,7 +13,6 @@ from safetensors.torch import load_file, save_file
 from .causal import RoutingCodec, build_generator, predict, routing_scores, supervised_losses
 from .data import MODEL_ID, MODEL_REVISIONS, manifest_digest, read_benchmark, read_records
 from .idle_run import check_devices
-from .lora_evaluate import install_tensors
 from .one_time import adapter_digest
 from .routing_data import TASKS, write_json
 
@@ -36,19 +35,34 @@ def load_start(model, root, codec, benchmark, audit):
     check_weights(model, weights)
     if report["adapter_sha256"] != adapter_digest(weights):
         raise ValueError("Public SFT adapter checksum mismatch")
-    install_tensors(model, weights)
+    install_generator(model, weights)
     for name, p in model.named_parameters():
         p.requires_grad_(".lora_B." in name)
     return report
 
 
 def check_weights(model, weights):
-    expected = get_peft_model_state_dict(model)
+    expected = get_peft_model_state_dict(model, save_embedding_layers=False)
     if weights.keys() != expected.keys():
         raise ValueError("Missing or unexpected adapter entries")
     for name, tensor in weights.items():
         if tensor.shape != expected[name].shape or tensor.dtype != torch.float32 or not tensor.isfinite().all():
             raise ValueError(f"Invalid tensor {name}")
+
+
+@torch.no_grad()
+def install_generator(model, weights):
+    """These replicas are complete models, even when a Gloo process group is active.
+
+    Copy the validated LoRA-only state directly. PEFT's general setter may import
+    tensor-parallel helpers for any distributed job, even for independent clients.
+    """
+    check_weights(model, weights)
+    for key, parameter in get_peft_model_state_dict(model, save_embedding_layers=False).items():
+        parameter.copy_(weights[key])
+    live = get_peft_model_state_dict(model, save_embedding_layers=False)
+    if adapter_digest(live) != adapter_digest(weights):
+        raise ValueError("Loaded adapter does not match the supplied state")
 
 
 def calibrate(source, task, model_id, root):
