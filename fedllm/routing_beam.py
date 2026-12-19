@@ -108,15 +108,20 @@ def main():
     evaluator = Evaluation(source, args.task, model, root / "warm" / variant, torch.device("cuda", 0))
     if manifest_digest(evaluator.audit) != REFERENCE_AUDITS[args.task]:
         raise ValueError("Unexpected reference split")
+    native = evaluator.audit
     if args.run_id == "public":
         folder = root / "baseline" / variant
         digest = evaluator.public["adapter_sha256"]
     else:
         folder = root / "campaign" / args.run_id
         trial, plan = find_trial(root / "campaign", args.run_id)
-        if trial["warm"] != variant or trial["kind"] != "reference":
+        if trial["warm"] != variant:
             raise ValueError("Unexpected checkpoint identity")
-        proof, _ = verify_evidence(folder, trial, plan, evaluator.audit)
+        native = json.loads((source.parent / trial["kind"] / "audit.json").read_text())
+        if (manifest_digest(native) != trial["partition_audit_sha256"]
+                or native["public_sha256"] != evaluator.audit["public_sha256"]):
+            raise ValueError("Unmatched validation splits")
+        proof, _ = verify_evidence(folder, trial, plan, native)
         state = load_file(folder / "node-0/adapter/adapter_model.safetensors")
         digest = adapter_digest(state)
         if proof["adapter_sha256"] != digest:
@@ -138,7 +143,7 @@ def main():
     report = {"task": args.task, "variant": variant, "adapter_sha256": digest, "gpu_uuids": gpu,
               "run_id": args.run_id, "seconds": elapsed, "peak_bytes": torch.cuda.max_memory_allocated(),
               "beams": args.beams, "checked_greedy": args.check_greedy,
-              "validation": score_predictions(labels, predicted, evaluator.audit, evaluator.audit)}
+              "validation": score_predictions(labels, predicted, evaluator.audit, native)}
     if args.task == "banking77":
         names = evaluator.benchmark["label_names"]
         report["support_subset"] = support_subset(labels, predicted, names)

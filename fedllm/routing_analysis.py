@@ -92,8 +92,9 @@ def bootstrap(labels, vectors, site_counts, *, draws=4000, seed=20261220):
 def intervals(labels, vectors, site_counts, means, draws):
     estimates = bootstrap(labels, vectors, site_counts, draws=draws)
     comparisons = {}
-    pairs = [(f"{a}/raw", f"{b}/raw") for a, b in CONTRASTS]
-    pairs += [(f"{arm}/constrained", f"{arm}/raw") for arm in ("public", "sft", "rloo", "hybrid", "once")]
+    pairs = [(f"{a}/{mode}", f"{b}/{mode}") for a, b in CONTRASTS for mode in ("raw", "beam4")]
+    pairs += [(f"{arm}/{a}", f"{arm}/{b}") for arm in ("public", "sft", "rloo", "hybrid", "once", "columns")
+              for a, b in (("constrained", "raw"), ("beam4", "raw"), ("beam4", "constrained"))]
     for first, second in pairs:
         if first not in estimates or second not in estimates:
             continue
@@ -129,7 +130,7 @@ def checked_sources(root, task):
     return audits, pool
 
 
-def collect(root, plan, task, partial):
+def collect(root, plan, task, partial, beam=False):
     source = root / "data" / task / "reference"
     audits, identity = checked_sources(root, task)
     reference = audits["reference"]
@@ -140,16 +141,27 @@ def collect(root, plan, task, partial):
     vectors = defaultdict(list)
     digest = manifest_digest(plan)
 
-    def score(directory, arm, report, kind, metadata):
-        for mode in MODES:
-            values = json.loads((directory / f"{mode}.json").read_text())
+    def score(directory, arm, report, kind, metadata, variant):
+        sources = {mode: (directory / f"{mode}.json", report["scores"][mode]) for mode in MODES}
+        if beam:
+            name = metadata["run_id"] if metadata["repeat"] is not None else "public"
+            folder = root / "beam" / f"{variant}-{name}-k4"
+            if not partial or (folder / "verified.json").is_file():
+                secondary = json.loads((folder / "verified.json").read_text())
+                identity = report.get("adapter_sha256", report.get("public_adapter_sha256"))
+                if (secondary["variant"] != variant or secondary["task"] != task or secondary["beams"] != 4
+                        or secondary["adapter_sha256"] != identity or secondary["run_id"] != name):
+                    raise ValueError("Beam evaluation is not paired with the original checkpoint")
+                sources["beam4"] = (folder / "predictions.json", secondary["validation"])
+        for mode, (path, expected) in sources.items():
+            values = json.loads(path.read_text())
             if any(type(x) is not int for x in values):
                 raise ValueError("Non-integer predictions")
             prediction = torch.tensor(values)
             scored = score_predictions(labels, prediction, reference, audits[kind])
-            if scored != report["scores"][mode]:
+            if scored != expected:
                 raise ValueError(f"Prediction verification failed at {directory}")
-            if mode == "constrained" and scored["validity"] != 1.:
+            if mode != "raw" and scored["validity"] != 1.:
                 raise ValueError("Invalid constrained answer")
             summary = {**metadata, "task": task, "arm": arm, "decoder": mode,
                        **{key: scored[key] for key in (*METRICS, "native_worst", "examples")}}
@@ -166,7 +178,7 @@ def collect(root, plan, task, partial):
         if (receipt["public_adapter_sha256"] != calibration["adapter_sha256"]
                 or receipt["scores"]["raw"]["prediction_sha256"] != calibration["prediction_sha256"]):
             raise ValueError("Public baseline replay differs from calibration")
-        score(baseline, arm, receipt, "reference", {"run_id": variant, "repeat": None})
+        score(baseline, arm, receipt, "reference", {"run_id": variant, "repeat": None}, variant)
     for trial in plan["trials"]:
         if trial["task"] != task:
             continue
@@ -195,7 +207,7 @@ def collect(root, plan, task, partial):
                     "site_steps": sum(x["charged_steps"] for x in proof["journals"]),
                     **{k: proof[k] for k in ("coordinates", "sent_payload_bytes", "busiest_site_bytes", "train_s",
                                                "peak_train_vram_bytes", "revision", "adapter_sha256", "gpu_uuids")}}
-        score(directory, trial["arm"], receipt, trial["kind"], metadata)
+        score(directory, trial["arm"], receipt, trial["kind"], metadata, trial["warm"])
     return labels.numpy(), np.asarray(reference["label_counts"]), vectors, entries, identity
 
 
@@ -223,6 +235,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--partial", action="store_true", help="Report only completed development runs")
     parser.add_argument("--draws", type=int, default=4000)
+    parser.add_argument("--with-beam", action="store_true", help="Verify the inference-only width-four comparison")
     args = parser.parse_args()
     plan = open_plan(args.root / "campaign")
     bound = composition(plan["trials"])
@@ -230,12 +243,12 @@ def main():
             or [(t["task"], t["arm"], t["seed"]) for t in plan["trials"]] != list(schedule())):
         raise ValueError("Campaign does not match the registered schedule")
     result = {"campaign_sha256": manifest_digest(plan), "planned_epsilon": bound, "delta": plan["delta"],
-              "draws": args.draws, "partial": args.partial, "tasks": {}}
+              "draws": args.draws, "partial": args.partial, "with_beam": args.with_beam, "tasks": {}}
     runs = []
     for task in TASKS:
-        labels, weights, vectors, entries, identity = collect(args.root, plan, task, args.partial)
+        labels, weights, vectors, entries, identity = collect(args.root, plan, task, args.partial, args.with_beam)
         means = summarize(entries)
-        print(f"Checked {task} with {len(entries)//2-2} completed training runs", flush=True)
+        print(f"Checked {task} with {sum(e['decoder'] == 'raw' for e in entries)-2} completed training runs", flush=True)
         eligible = {k: v for k, v in vectors.items() if k.startswith("public/") or len(v) == 3}
         contrasts = intervals(labels, eligible, weights, means, args.draws)
         result["tasks"][task] = {"pool_sha256": identity, "means": means, "contrasts": contrasts}
