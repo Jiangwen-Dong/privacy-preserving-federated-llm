@@ -9,7 +9,9 @@ RESOURCES = ("gpu_seconds", "checkpoint_mib", "network_mib")
 
 
 def replay(jobs, windows, policy):
-    """Schedule at most one round per job per window with all three sites present."""
+    """Schedule at most one round per job per window with every required site present."""
+    if not callable(policy) and policy not in ("fixed", "compute_only"):
+        raise ValueError("Unknown scheduling policy")
     remaining = {job["name"]: job["rounds"] for job in jobs}
     completion = {}
     placements = []
@@ -18,6 +20,8 @@ def replay(jobs, windows, policy):
         ready = [job for job in jobs if job["release_window"] <= start and remaining[job["name"]] > 0]
         if policy == "compute_only":
             ready.sort(key=lambda job: max(site[0] for site in job["demand"]))
+        elif callable(policy):
+            ready.sort(key=lambda job: policy(start, job, remaining[job["name"]]))
         for job in ready:
             demand = job["demand"]
             if any(required > free for need, budget in zip(demand, available, strict=True)

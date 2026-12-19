@@ -372,6 +372,15 @@ python -m fedllm.schedule_replay --output runs/schedule-baselines/synthetic.json
 
 The probe checks the fixture layout, direct mean, and scripted abort and duplicate handling. Its exposure ledger uses synthetic updates under a fixed example privacy mechanism. The scheduler reports job completion and capacity use on synthetic three-site traces. Cross-host authentication, filesystem permissions, and measured scheduling traces are separate deployment checks.
 
+After the generative campaign, replay the measured local training times, adapter file sizes and sent tensor payloads under synthetic per-site quota calendars. The joint policy ranks work by the number of spare future windows estimated to fit its remaining rounds. Every policy enforces all observed compute, checkpoint write and network limits. Ablations hide one resource from the forecast at a time. An independent trace verifier checks round order, releases, completion and capacity. A small-instance offline reference bounds achievable completions with perfect knowledge. The 100-job scaling check duplicates profiles across 24 simulated sites.
+
+```bash
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=. python tests/check_capacity.py \
+  --root "$root" --output "$root/capacity"
+```
+
+This is a CPU simulation. It launches no training or transfers. File size estimates checkpoint write demand. The simulator has no live authority over devices, releases, workloads or network capacity.
+
 ### Persistent accounting on the training send path
 
 The optional release journal reserves each site's contributing DP steps before a round tensor can enter aggregation. Every rank must reserve successfully before any rank enters the round's tensor exchange. Each site uses a persistent directory for its fixed shard, mechanism and cumulative cap. The first launch enrolls the journal. Further runs reuse it with a new run ID and omit the enrollment flag. Repeat run IDs and automatic retransmissions are disabled. Reservations remain charged after an interrupted round, including cases where delivery remains uncertain.
