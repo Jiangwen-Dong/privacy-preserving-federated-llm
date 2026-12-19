@@ -49,7 +49,7 @@ def positive_float(value):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["local", "central", "ring", "one-time"], default="ring")
+    parser.add_argument("--mode", choices=["local", "central", "ring", "chunked-ring", "one-time"], default="ring")
     parser.add_argument("--task", choices=[*BENCHMARKS, "synthetic"], default="banking77")
     parser.add_argument("--model", choices=MODEL_REVISIONS, default=MODEL_ID)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
@@ -132,6 +132,8 @@ def parse_args():
     if args.no_dp and args.max_epsilon is not None:
         parser.error("--max-epsilon requires DP")
     release_settings = (args.release_journal, args.release_run_id, args.release_max_epsilon)
+    if args.mode == "chunked-ring" and not all(release_settings):
+        parser.error("Chunked ring requires the journal settings")
     if args.mode == "one-time" and (not all(release_settings) or not args.run_dir or args.freeze_intent_head):
         parser.error("One-time release requires the journal settings, --run-dir and a trainable classifier")
     if any(release_settings) or args.init_release_journal:
@@ -276,7 +278,7 @@ def run(args, rank, nodes, device):
     rounds = []
     receipt = None
     pre_release_confusion = None
-    repeated = args.mode in ("ring", "central")
+    repeated = args.mode in ("ring", "chunked-ring", "central")
     run_start = perf_counter()
 
     for round_no in range(1, args.rounds + 1):

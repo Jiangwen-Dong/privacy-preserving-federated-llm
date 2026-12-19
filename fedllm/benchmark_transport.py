@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 from datetime import timedelta
+from itertools import permutations
 from pathlib import Path
 from time import perf_counter, sleep
 
@@ -14,6 +15,8 @@ from .aggregation import aggregate_update
 
 UPDATE_SIZES = {"logit-diagonal": 154, "pca128": 9856, "full-head": 68992, "warm-lora": 609664}
 CLINC150_UPDATE_SIZES = {"clinc150-head": 134400, "clinc150-rank8": 675072}
+ROUTING_SIZES = {"routing-columns": 384, "routing-small": 196608, "routing-large": 401408}
+ALL_SIZES = UPDATE_SIZES | CLINC150_UPDATE_SIZES | ROUTING_SIZES
 
 
 def measure(args):
@@ -24,14 +27,17 @@ def measure(args):
               "repeats": args.repeats, "straggler_ms": args.straggler_ms, "sizes": {}}
     tag = 1
     for variant in args.sizes:
-        dimension = (UPDATE_SIZES | CLINC150_UPDATE_SIZES)[variant]
+        dimension = ALL_SIZES[variant]
         generator = torch.Generator().manual_seed(42)
         updates = torch.randn(nodes, dimension, generator=generator)
         expected = updates.mean(dim=0)
         latency = {"central": [], "ring": []}
+        if args.include_chunked_ring:
+            latency["chunked-ring"] = []
+        orders = list(permutations(latency))
         payloads = {}
         for step in range(args.warmup + args.repeats):
-            modes = ("central", "ring") if step % 2 == 0 else ("ring", "central")
+            modes = orders[step % len(orders)]
             for mode in modes:
                 dist.barrier()
                 start = perf_counter()
@@ -54,7 +60,7 @@ def measure(args):
                 if step >= args.warmup:
                     latency[mode].append(timing.item() * 1000)
         sizes = {"fp32_parameters": dimension}
-        for mode in ("central", "ring"):
+        for mode in latency:
             timings = torch.tensor(latency[mode], dtype=torch.float64)
             sizes[mode] = {
                 "median_max_ms": timings.quantile(0.5).item(),
@@ -75,7 +81,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=60)
-    parser.add_argument("--sizes", nargs="+", choices=UPDATE_SIZES | CLINC150_UPDATE_SIZES, default=list(UPDATE_SIZES))
+    parser.add_argument("--sizes", nargs="+", choices=ALL_SIZES, default=list(UPDATE_SIZES))
+    parser.add_argument("--include-chunked-ring", action="store_true",
+                        help="Also benchmark reduce-scatter/all-gather with counterbalanced order.")
     parser.add_argument("--straggler-ms", type=float, default=0,
                         help="Delay the last rank before aggregation by this many milliseconds.")
     args = parser.parse_args()

@@ -12,6 +12,7 @@ from fedllm.causal import (IntentTrie, decode, intent_ids, policy_losses, positi
 from fedllm.prompt_dp import AdapterSpace, PromptGradients, clip_and_sum, set_private_gradient, trainable_linears
 from fedllm.privacy import PrivacyLedger
 from fedllm.public_sft import install_generator
+from fedllm.routing_beam import beam_decode
 from fedllm.routing_data import pool_digest, redistribute
 
 
@@ -158,6 +159,21 @@ class CausalTests(unittest.TestCase):
         self.assertEqual(choice.tolist(), [1, 7, 1])
         with self.assertRaises(ValueError):
             decode(None, self.ids, self.mask, 3, 1, 0, generator=torch.Generator(), trie=trie)
+
+    def test_beam_matches_greedy_and_exhaustive_sequence_scores(self):
+        model = tiny_model()
+        answers = torch.tensor([[9, 1, 0], [9, 7, 1], [6, 1, 0], [6, 2, 1], [6, 3, 1]])
+        trie = IntentTrie(answers, 1, 0, "cpu")
+        greedy, _ = decode(model, self.ids, self.mask, 3, 1, 0, trie=trie)
+        guess, _ = beam_decode(model, self.ids, self.mask, answers, trie, 1, 0, beams=1)
+        self.assertTrue(torch.equal(guess, intent_ids(greedy, answers)))
+        best, score = beam_decode(model, self.ids, self.mask, answers, trie, 1, 0, beams=len(answers))
+        exact = torch.stack([
+            response_logprobs(model, self.ids, self.mask, row.repeat(3, 1), row.ne(0).repeat(3, 1)).sum(1)
+            for row in answers
+        ], dim=1)
+        self.assertTrue(torch.equal(best, exact.argmax(1)))
+        torch.testing.assert_close(score, exact.max(1).values)
 
     def test_distribution_controls(self):
         shards = [[{"text": f"{i}-{j}", "label": j % 7} for j in range(n)]

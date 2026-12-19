@@ -16,7 +16,7 @@ RANK = 8
 class RoutingCodec:
     """Left-pad the chat prompt. Every answer includes an explicit end token."""
 
-    def __init__(self, model_id, task, labels):
+    def __init__(self, model_id, task, labels, *, instruction=INSTRUCTION):
         self.tokenizer = benchmark_tokenizer(model_id)
         self.tokenizer.padding_side = "left"
         self.width = PROMPT_WIDTH[task]
@@ -30,12 +30,12 @@ class RoutingCodec:
         length = max(map(len, sequences))
         self.answers = torch.tensor([s + [self.pad] * (length - len(s)) for s in sequences])
         self.spec = {"task": task, "model": model_id, "model_revision": MODEL_REVISIONS[model_id],
-                     "labels": labels, "instruction": INSTRUCTION, "prompt_width": self.width,
+                     "labels": labels, "instruction": instruction, "prompt_width": self.width,
                      "answer_tokens": self.answers.tolist(), "rank": RANK,
                      "template_sha256": manifest_digest(self.tokenizer.chat_template)}
 
     def encode(self, rows):
-        dialogs = [[{"role": "system", "content": INSTRUCTION}, {"role": "user", "content": row["text"]}]
+        dialogs = [[{"role": "system", "content": self.spec["instruction"]}, {"role": "user", "content": row["text"]}]
                    for row in rows]
         batch = self.tokenizer.apply_chat_template(
             dialogs, add_generation_prompt=True, tokenize=True, padding="max_length",

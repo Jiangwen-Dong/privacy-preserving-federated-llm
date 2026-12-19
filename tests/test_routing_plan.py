@@ -9,6 +9,7 @@ from fedllm.data import manifest_digest
 from fedllm.privacy import training_epsilon
 from fedllm.release_journal import ACCOUNTANT_VERSION
 from fedllm.routing_campaign import run_slot
+from fedllm.routing_audit import curve, envelope
 from fedllm.routing_data import write_json
 from fedllm.routing_plan import DELTA, composition, open_plan, schedule, settings
 from fedllm.routing_train import objective_at
@@ -34,6 +35,13 @@ class RoutingPlanTests(unittest.TestCase):
         self.assertGreater(composition([trial, dict(duplicate, noise_multiplier=2.)]), expected)
         with self.assertRaises(ValueError):
             composition([dict(trial, noise_multiplier=0.)])
+
+    def test_orderwise_envelope_matches_separate_worst_case_calculation(self):
+        first = dict(settings("sft"), sizes=[3100, 2500, 3000], noise_multiplier=3.)
+        second = dict(first, batch_size=64, sizes=[1210, 1580, 1700], noise_multiplier=4.)
+        groups = [[curve(n, t["batch_size"], t["noise_multiplier"], 12) for n in t["sizes"]]
+                  for t in (first, second)]
+        self.assertAlmostEqual(envelope(groups)["epsilon"], composition([first, second]))
 
     def test_refuse_altered_plan_or_claimed_run(self):
         with tempfile.TemporaryDirectory() as temp:
