@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from fedllm.capacity import POLICIES, offline_bound, schedule, verify
+from fedllm.capacity import OMIT, POLICIES, lookahead, offline_bound, schedule, verify
 from fedllm.data import manifest_digest
 from fedllm.routing_data import TASKS, write_json
 from fedllm.routing_plan import find_trial
@@ -71,9 +71,9 @@ def calendars(jobs, stressed, rng):
     return expected, changed
 
 
-def experiment(profiles, seed):
+def experiment(profiles, seed, *, planning=False):
     traces = []
-    for repeat in range(TRIALS):
+    for repeat in range(2 * TRIALS if planning else TRIALS):
         rng = random.Random(seed + repeat)
         jobs = [{**job, "release_window": rng.randrange(2)} for job in profiles]
         rng.shuffle(jobs)
@@ -89,6 +89,15 @@ def experiment(profiles, seed):
                     if outcome["completed"] > limit:
                         raise ValueError("More completions than the exact offline limit")
                     results[policy] = {**outcome, "partial_rounds": pending}
+                if planning:
+                    for omit in (None, *OMIT):
+                        tag = "plan" if omit is None else f"plan_{omit}"
+                        outcome = lookahead(jobs, actual, forecast, ignore=omit)
+                        pending = verify(jobs, actual, outcome)
+                        if (outcome["completed"] > limit or
+                                (not omit and calendar == "accurate" and outcome["completed"] != limit)):
+                            raise ValueError("Inconsistent lookahead results")
+                        results[tag] = {**outcome, "partial_rounds": pending}
                 traces.append(dict(repeat=repeat, scenario=name, calendar=calendar, jobs=jobs, forecast=forecast,
                                    actual=actual, offline_limit=limit, policies=results))
     return traces
@@ -97,7 +106,7 @@ def experiment(profiles, seed):
 def summarize(traces):
     totals = {"jobs": sum(len(trace["jobs"]) for trace in traces),
               "offline_limit": sum(trace["offline_limit"] for trace in traces)}
-    for policy in POLICIES:
+    for policy in traces[0]["policies"]:
         complete = Counter(dict.fromkeys(ARMS, 0))
         common_wait = []
         partial = 0
@@ -148,6 +157,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--lookahead", action="store_true", help="Use fresh calendars for the planning study")
     args = parser.parse_args()
     args.output.mkdir(exist_ok=False, parents=True)
     jobs, legacy = synthetic_traces()
@@ -158,8 +168,8 @@ def main():
             verify(jobs, windows, item)
     for i, task in enumerate(TASKS):
         profiles = measurements(args.root, task)
-        seed = 20261220 + 1000 * i
-        traces = experiment(profiles, seed)
+        seed = (20271301 if args.lookahead else 20261220) + 1000 * i
+        traces = experiment(profiles, seed, planning=args.lookahead)
         with gzip.open(args.output / f"{task}.json.gz", "xt", encoding="utf-8") as stream:
             json.dump(traces, stream, allow_nan=False)
         block = {"profiles": profiles, "seed": seed, "traces": len(traces),

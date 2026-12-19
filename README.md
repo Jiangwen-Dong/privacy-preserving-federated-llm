@@ -381,6 +381,8 @@ CUDA_VISIBLE_DEVICES="" PYTHONPATH=. python tests/check_capacity.py \
 
 This is a CPU simulation. It launches no training or transfers. File size estimates checkpoint write demand. The simulator has no live authority over devices, releases, workloads or network capacity.
 
+For a second replay with fresh synthetic calendars, add `--lookahead` and choose a new output directory. This compares the rankings with a planner for up to four jobs and eight windows of four rounds per job. It maximizes expected completions under the announced calendar, then favors shorter turnaround and fewer partial rounds. It replans against the observed limits at each window. For larger queues the planner uses the earlier ranking rule.
+
 ### Persistent accounting on the training send path
 
 The optional release journal reserves each site's contributing DP steps before a round tensor can enter aggregation. Every rank must reserve successfully before any rank enters the round's tensor exchange. Each site uses a persistent directory for its fixed shard, mechanism and cumulative cap. The first launch enrolls the journal. Further runs reuse it with a new run ID and omit the enrollment flag. Repeat run IDs and automatic retransmissions are disabled. Reservations remain charged after an interrupted round, including cases where delivery remains uncertain.

@@ -115,3 +115,67 @@ def offline_bound(jobs, actual):
         reachable = updated
     indices = np.argwhere(reachable)
     return int((indices == np.asarray(shape) - 1).sum(1).max())
+
+
+def lookahead(jobs, actual, forecast, *, ignore=None):
+    """Plan a small queue using future forecasts, observing real capacity one window at a time.
+
+    The value table uses advertised capacities only. At dispatch choose the best
+    feasible combination using the observed *current* limits and that table.
+    Large queues fall back to the linear scan of future opportunities.
+    """
+    validate(jobs, actual)
+    validate(jobs, forecast)
+    if len(actual) != len(forecast) or (ignore is not None and ignore not in OMIT):
+        raise ValueError("Mismatched calendars or unsupported forecast ablation")
+    n, horizon = len(jobs), len(actual)
+    if n > 4 or horizon > 8 or any(j["rounds"] > 4 for j in jobs):
+        return schedule(jobs, actual, forecast, ignore or "joint")
+
+    limits = np.array([job["rounds"] for job in jobs])
+    shape = tuple(limits + 1)
+    states = np.indices(shape).reshape(n, -1).T
+    # With exact objective ties np.argmax chooses the first action in input order.
+    actions = np.array(list(product((1, 0), repeat=n)))
+    demand = np.tensordot(actions, np.asarray([j["demand"] for j in jobs]), axes=1)
+    next_progress = states[:, None, :] + actions
+    valid = (next_progress <= limits).all(axis=2)
+    next_ids = np.ravel_multi_index(next_progress.transpose(2, 0, 1), shape, mode="clip")
+    completed = ((next_progress == limits) & (actions == 1)).astype(np.int64)
+    # Priorities are completion count, total delay of completed jobs, then fewer partial rounds.
+    bonus = n * horizon + 1
+    scale = int(limits.sum()) + 1
+    release = np.array([min(j["release_window"], horizon) for j in jobs])
+    spent = actions.sum(axis=1)
+    opening = (actions * release).max(axis=1)
+    active = [i for i in range(3) if i != OMIT.get(ignore)]
+    values = np.zeros((horizon + 1, len(states)), dtype=np.int64)
+
+    def reward(w):
+        return (bonus - (w + 1 - release)) * scale
+
+    for w in reversed(range(horizon)):
+        fits = (demand[:, :, active] <= np.asarray(forecast[w])[:, active]).all(axis=(1, 2))
+        allowed = valid & fits & (opening <= w)
+        credit = completed @ reward(w) - spent + values[w + 1, next_ids]
+        values[w] = np.where(allowed, credit, -1).max(axis=1)
+
+    state, placements, finish = 0, [], {}
+    for w, quotas in enumerate(actual):
+        fits = (demand <= np.asarray(quotas)).all(axis=(1, 2))
+        allowed = valid[state] & fits & (opening <= w)
+        credit = completed[state] @ reward(w) - spent + values[w + 1, next_ids[state]]
+        choice = int(np.where(allowed, credit, -1).argmax())
+        state = int(next_ids[state, choice])
+        for i in np.flatnonzero(actions[choice]):
+            job, r = jobs[i], int(states[state, i])
+            placements.append({"job": job["name"], "round": r, "window": w})
+            if r == job["rounds"]:
+                finish[job["name"]] = w + 1
+    delays = [finish[j["name"]] - j["release_window"] for j in jobs if j["name"] in finish]
+    pending = {j["name"]: j["rounds"] - int(states[state, i]) for i, j in enumerate(jobs)}
+    result = {"completed": len(finish), "total": n, "rounds_scheduled": len(placements),
+              "median_completion_windows": median(delays) if delays else None, "completion_window": finish,
+              "unscheduled_rounds": pending, "placements": placements}
+    verify(jobs, actual, result)
+    return result

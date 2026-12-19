@@ -3,7 +3,7 @@ import random
 import unittest
 from itertools import product
 
-from fedllm.capacity import POLICIES, offline_bound, schedule, verify
+from fedllm.capacity import OMIT, POLICIES, lookahead, offline_bound, schedule, verify
 from fedllm.schedule_replay import replay, synthetic_traces
 
 
@@ -72,6 +72,30 @@ class CapacityTests(unittest.TestCase):
                         for i, job in enumerate(jobs))
                 best = max(n, best)
             self.assertEqual(offline_bound(jobs, capacities), best)
+            self.assertEqual(lookahead(jobs, capacities, capacities)["completed"], best)
+
+    def test_small_planner_optimizes_latency_then_avoids_incomplete_rounds(self):
+        jobs = [{"name": name, "release_window": 0, "rounds": rounds, "demand": [[1, 1, 1]]}
+                for name, rounds in (("long", 3), ("short", 1))]
+        window = [[[1, 1, 1]]]
+        trace = lookahead(jobs, window * 4, window * 4)
+        self.assertEqual(trace["completion_window"], {"short": 1, "long": 4})
+        short = lookahead(jobs, window * 2, window * 2)
+        self.assertEqual(short["rounds_scheduled"], 1)
+        self.assertEqual(short["completion_window"], {"short": 1})
+        with self.assertRaises(ValueError):
+            lookahead(jobs, window, window, ignore="none")
+
+    def test_planner_observes_only_present_and_past_capacities(self):
+        jobs, traces = synthetic_traces()
+        full = traces["balanced"]
+        reduced = full[:3] + [[[0, 0, 0]] * 3] * 5
+        for ignored in (None, *OMIT):
+            planned = lookahead(jobs, full, full, ignore=ignored)
+            partial = lookahead(jobs, reduced, full, ignore=ignored)
+            self.assertEqual(partial["placements"], [p for p in planned["placements"] if p["window"] < 3])
+            verify(jobs, reduced, partial)
+        self.assertEqual(lookahead(jobs, full * 2, full * 2), schedule(jobs, full * 2, full * 2))
 
 
 if __name__ == "__main__":
