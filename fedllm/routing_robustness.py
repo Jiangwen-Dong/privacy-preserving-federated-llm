@@ -69,17 +69,19 @@ def fusion(evaluator, directory, trial):
                              for omit in range(nodes)]}
 
 
-def threshold_split(rows):
-    """Use ten in-scope requests per intent for calibration and reserve the remaining ten."""
+def threshold_split(rows, *, per_label=20):
+    """Use half the in-scope requests per intent for calibration and reserve the rest."""
+    if per_label < 2 or per_label % 2:
+        raise ValueError("Expected an even validation count per intent")
     groups = {}
     for index, row in enumerate(rows):
         groups.setdefault(row["label"], []).append(index)
     mask = torch.zeros(len(rows), dtype=torch.bool)
     for indices in groups.values():
-        if len(indices) != 20:
-            raise ValueError("Expected twenty validation requests per intent")
+        if len(indices) != per_label:
+            raise ValueError("Unexpected validation count per intent")
         ranked = sorted(indices, key=lambda i: hashlib.sha256(text_key(rows[i]["text"]).encode()).digest())
-        mask[ranked[:10]] = True
+        mask[ranked[:per_label // 2]] = True
     return mask
 
 
