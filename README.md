@@ -308,6 +308,19 @@ PYTHONPATH=.:tests python -m fedllm.idle_run check_noise_control \
   --root "$root" --task banking77 --space full --block 0
 ```
 
+**Collaboration across model sizes.** Following a verified one-time release and its local-model replay, compare three 0.5B sites with a public 1.5B shared model. The `routing_distill` runner checks each local adapter against its reservation. Each teaching packet contains a public round header and two intent IDs and a weight for each public prompt. All adaptation uses the ten-shot public calibration set with one deterministic typing perturbation, subject to overlap checks. The controls separate additional supervised training, a one-way larger teacher, substitution of public peers and two-way teaching from the released sites. Public validation measures both clean and corrupted requests. Each pass uses the same 16-prompt batches, three padded completions per prompt and trainable B matrices.
+
+```bash
+for task in banking77 clinc150; do
+  for rep in 42 43 44; do
+    python -m fedllm.idle_run fedllm.routing_distill --root "$root" \
+      --task "$task" --repeat "$rep" --output "$root/teaching-results"
+  done
+done
+```
+
+This sequential one-process experiment models a shared teacher and three clients. It requires the plan, existing one-time states and receipts, their local replay summaries, public initialization, the reference audit and public calibration and validation files. Site training shards and test files can be absent. Its packet checks require a trusted reference. The receiver can see each sender's predictions. Keep messages, models and internal measurements on the research server. Use a fresh output directory for each full experiment.
+
 ### Rank comparison on CLINC150 validation
 
 Pass the same prepared study directory and the rank-8 confirmation output directory. The pilot matches local DP, ring DP and public clipping-only ring across three seeds on partition 42. It checks both one-time baselines and writes the per-seed differences and replication decision to `summary.json`.
