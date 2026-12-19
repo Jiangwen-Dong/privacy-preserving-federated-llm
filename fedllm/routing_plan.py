@@ -68,7 +68,21 @@ def composition(trials):
     return float(accountant.get_epsilon(DELTA)) if counts else 0.
 
 
-def build_plan(data, warm):
+def check_rollout_batches(trials):
+    sizes = set()
+    for trial in trials:
+        width = trial.get("rollout_prompts", 0)
+        if type(width) is not int or width < 0 or width > trial["batch_size"]:
+            raise ValueError("Infeasible rollout batch")
+        if trial["objective"] in ("rloo", "hybrid"):
+            sizes.add(width)
+        elif width:
+            raise ValueError("Unexpected rollout setting in an SFT run")
+    if len(sizes) > 1:
+        raise ValueError("Use the same rollout batch for all policy steps")
+
+
+def build_plan(data, warm, *, rollout_prompts=0):
     inputs = {}
     for task in TASKS:
         for kind in KINDS:
@@ -89,6 +103,8 @@ def build_plan(data, warm):
     trials = []
     for task, arm, repeat in matrix:
         configuration = settings(arm)
+        if rollout_prompts and configuration["objective"] in ("rloo", "hybrid"):
+            configuration["rollout_prompts"] = rollout_prompts
         variant = "1.5B" if configuration["model"] == LARGE else "0.5B"
         warm_name = f"{task}-{variant}"
         public = json.loads((warm / warm_name / "calibration.json").read_text())
@@ -98,6 +114,7 @@ def build_plan(data, warm):
         trials.append({**configuration, **info, "task": task, "arm": arm, "seed": repeat,
                        "run_id": f"{task}-{arm}-{repeat}", "warm": warm_name,
                        "public_adapter_sha256": public["adapter_sha256"], "noise_multiplier": sigma})
+    check_rollout_batches(trials)
     budget = composition(trials)
     if not 0 < budget <= CAMPAIGN_CAP:
         raise ValueError(f"Planned cumulative budget exceeds the cap: {budget}")
@@ -114,6 +131,7 @@ def open_plan(root):
     ids = [trial["run_id"] for trial in plan["trials"]]
     if len(ids) != len(set(ids)) or not ids or any(Path(i).name != i or i in (".", "..") for i in ids):
         raise ValueError("Invalid or repeated campaign release ID")
+    check_rollout_batches(plan["trials"])
     return plan
 
 
@@ -130,8 +148,10 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--warm", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--rollout-prompts", type=int, default=0,
+                        help="Opt in to shared-prefill RLOO with this many prompts per generation pass")
     args = parser.parse_args()
-    plan = build_plan(args.data, args.warm)
+    plan = build_plan(args.data, args.warm, rollout_prompts=args.rollout_prompts)
     # Precharge the entire fixed schedule before training. Never reuse a claimed slot.
     args.output.mkdir(parents=True, exist_ok=False)
     write_json(args.output / "plan.json", plan)

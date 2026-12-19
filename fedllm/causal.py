@@ -126,21 +126,30 @@ class IntentTrie:
 
 
 @torch.no_grad()
-def decode(model, prompt, mask, width, eos, pad, *, generator=None, trie=None):
+def decode(model, prompt, mask, width, eos, pad, *, generator=None, trie=None, samples=1):
     """Greedy or full-softmax sampled decoding. No shortlist or target-conditioned stopping."""
     cache = None
     ids = prompt
     if generator is not None and trie is not None:
         raise ValueError("The policy loss uses full-vocabulary sampling")
-    state = torch.zeros(len(prompt), device=prompt.device, dtype=torch.long)
-    done = torch.zeros(len(prompt), device=prompt.device, dtype=torch.bool)
+    if samples < 1 or (samples != 1 and generator is None):
+        raise ValueError("Shared prompt prefill requires sampled trajectories")
+    state = torch.zeros(len(prompt) * samples, device=prompt.device, dtype=torch.long)
+    done = torch.zeros_like(state, dtype=torch.bool)
     tokens, active = [], []
-    for _ in range(width):
+    for step in range(width):
         with torch.autocast(prompt.device.type, dtype=torch.bfloat16, enabled=prompt.is_cuda):
             outputs = model(input_ids=ids, attention_mask=mask, position_ids=position_ids(mask)[:, -ids.size(1):],
                             use_cache=True, past_key_values=cache, logits_to_keep=1)
         cache = outputs.past_key_values
         logits = outputs.logits[:, -1].float()
+        if step == 0 and samples > 1:
+            # Independent draws from each prompt's distribution share one prefill.
+            # Keep trajectories for each prompt adjacent through scoring and clipping.
+            parent = torch.arange(len(prompt), device=prompt.device).repeat_interleave(samples)
+            cache.reorder_cache(parent)
+            logits = logits.index_select(0, parent)
+            mask = mask.index_select(0, parent)
         if trie is not None:
             choice, state = trie.greedy(logits, state)
         elif generator is None:
@@ -166,14 +175,22 @@ def rloo_advantages(rewards):
 def policy_losses(model, prompt, mask, answers, eos, pad, generator, samples=4):
     if generator is None or samples < 2:
         raise ValueError("RL requires on-policy sampling and a prompt-local baseline")
+    actions = decode(model, prompt.repeat_interleave(samples, 0), mask.repeat_interleave(samples, 0),
+                     answers.shape[1], eos, pad, generator=generator)
+    return trajectory_losses(model, prompt, mask, answers, actions, samples)
+
+
+def trajectory_losses(model, prompt, mask, answers, actions, samples):
+    """Score fixed on-policy draws from the current step without any cross-prompt baseline."""
     count, width = answers.shape
-    prompt = prompt.repeat_interleave(samples, 0)
-    mask = mask.repeat_interleave(samples, 0)
-    tokens, active = decode(model, prompt, mask, width, eos, pad, generator=generator)
+    tokens, active = actions
+    if tokens.shape != (count * samples, width) or active.shape != tokens.shape or samples < 2:
+        raise ValueError("Expected a fixed block of trajectories per prompt")
     # The entire sampled sequence, through the first EOS, is one action.
     exact = tokens.view(count, samples, width).eq(answers[:, None, :]).all(-1).float()
     advantages = rloo_advantages(exact)
-    scores = response_logprobs(model, prompt, mask, tokens, active).sum(1).view(count, samples)
+    scores = response_logprobs(model, prompt.repeat_interleave(samples, 0), mask.repeat_interleave(samples, 0),
+                               tokens, active).sum(1).view(count, samples)
     return -(advantages * scores).mean(1)
 
 

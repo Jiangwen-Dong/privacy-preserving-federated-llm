@@ -5,11 +5,13 @@ from unittest.mock import patch
 import torch
 from peft import LoraConfig, TaskType, get_peft_model, get_peft_model_state_dict
 from torch import nn
+from torch.utils.data import TensorDataset
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from fedllm.causal import (IntentTrie, decode, intent_ids, policy_losses, position_ids, response_logprobs,
                            rloo_advantages, routing_scores, supervised_losses)
-from fedllm.prompt_dp import AdapterSpace, PromptGradients, clip_and_sum, set_private_gradient, trainable_linears
+from fedllm.prompt_dp import (AdapterSpace, PromptGradients, clip_and_sum, private_step, set_private_gradient,
+                              trainable_linears)
 from fedllm.privacy import PrivacyLedger
 from fedllm.public_sft import install_generator
 from fedllm.routing_beam import beam_decode
@@ -116,6 +118,47 @@ class CausalTests(unittest.TestCase):
             noise.assert_called_once()
         torch.testing.assert_close(torch.cat([layer.weight.grad.flatten() for layer in layers]),
                                    (torch.arange(6) + 1.25) / 4)
+
+    def test_shared_prefill_matches_repeated_prompts_with_controlled_sampling(self):
+        model = tiny_model()
+        first = decode(model, self.ids, self.mask, 6, 1, 0, samples=4,
+                       generator=torch.Generator().manual_seed(12))
+        second = decode(model, self.ids.repeat_interleave(4, 0), self.mask.repeat_interleave(4, 0),
+                        6, 1, 0, generator=torch.Generator().manual_seed(12))
+        for a, b in zip(first, second, strict=True):
+            torch.testing.assert_close(a, b)
+        self.assertGreater(len(first[0][:4].unique(dim=0)), 1)
+        with self.assertRaises(ValueError):
+            decode(model, self.ids, self.mask, 6, 1, 0, samples=4)
+
+    def test_batched_rollout_preserves_prompt_grouping_and_single_noise_draw(self):
+        # An uneven 3-prompt batch split into two gradient batches with four actions per prompt.
+        dataset = TensorDataset(self.ids, self.mask, self.answers, torch.arange(3))
+        actions = self.answers.repeat_interleave(4, 0).clone()
+        actions[1::4, 0] = 12
+        actions[3::4, 0] = 13
+        codec = SimpleNamespace(pad=0, eos=1)
+
+        def run(width):
+            model = tiny_model()
+            space = AdapterSpace(trainable_linears(model))
+            optimizer = torch.optim.SGD(space.parameters, lr=.01)
+            ledger = PrivacyLedger(3, 3, .05, 1., 1e-5)
+            chunks = [actions] if width else actions.split(8)
+            draws = [(chunk, chunk.ne(0)) for chunk in chunks]
+            target = "fedllm.prompt_dp.decode" if width else "fedllm.causal.decode"
+            with patch("random.SystemRandom.sample", return_value=[0, 1, 2]), \
+                    patch(target, side_effect=draws) as decode_call, \
+                    patch("fedllm.prompt_dp.torch.randn", wraps=torch.randn) as noise:
+                private_step(model, space, dataset, optimizer, ledger, codec, "rloo",
+                             torch.Generator().manual_seed(8), torch.Generator().manual_seed(11),
+                             microbatch=8, samples=4, rollout_prompts=width)
+            self.assertEqual(ledger.steps, 1)
+            self.assertEqual(noise.call_count, 1)
+            self.assertEqual(decode_call.call_count, len(chunks))
+            return space.vector()
+
+        torch.testing.assert_close(run(3), run(0), rtol=0., atol=0.)
 
     def test_column_projection_matches_differentiation_and_averages_linearly(self):
         layers = [nn.Linear(2, 3, bias=False), nn.Linear(3, 1, bias=False)]

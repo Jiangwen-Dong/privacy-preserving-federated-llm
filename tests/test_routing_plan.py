@@ -11,11 +11,20 @@ from fedllm.release_journal import ACCOUNTANT_VERSION
 from fedllm.routing_campaign import run_slot
 from fedllm.routing_audit import curve, envelope
 from fedllm.routing_data import write_json
-from fedllm.routing_plan import DELTA, composition, open_plan, schedule, settings
+from fedllm.routing_plan import DELTA, check_rollout_batches, composition, open_plan, schedule, settings
 from fedllm.routing_train import objective_at
 
 
 class RoutingPlanTests(unittest.TestCase):
+    def test_rollout_batch_is_public_and_consistent(self):
+        policy = dict(settings("rloo"), rollout_prompts=32)
+        check_rollout_batches([policy, dict(settings("hybrid"), rollout_prompts=32), settings("sft")])
+        for invalid in (settings("rloo"), dict(settings("hybrid"), rollout_prompts=16),
+                        dict(settings("sft"), rollout_prompts=32), dict(policy, rollout_prompts=129),
+                        dict(policy, rollout_prompts=True)):
+            with self.assertRaises(ValueError):
+                check_rollout_batches([policy, invalid])
+
     def test_fixed_matrix_with_matched_work_and_hybrid_budget(self):
         slots = list(schedule())
         self.assertEqual(len(set(slots)), 64)

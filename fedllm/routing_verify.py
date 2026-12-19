@@ -61,6 +61,7 @@ def verify_evidence(root, trial, plan_digest, audit):
         report = json.loads((site / "metrics.json").read_text())
         config, summary = report["config"], report["summary"]
         if (any(config[k] != v for k, v in trial.items()) or config["campaign_sha256"] != plan_digest
+                or config.get("rollout_prompts", 0) != trial.get("rollout_prompts", 0)
                 or config["world_size"] != len(trial["sizes"]) or config["train_examples"] != size
                 or config["shard_id"] != rank or config["node"] != rank or config["eval_split"] != "validation"
                 or config["release_run_id"] != trial["run_id"] or config["release_max_epsilon"] != trial["max_epsilon"]

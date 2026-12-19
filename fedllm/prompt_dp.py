@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn.utils import parameters_to_vector
 
-from .causal import policy_losses, supervised_losses
+from .causal import decode, policy_losses, supervised_losses, trajectory_losses
 
 
 def trainable_linears(model):
@@ -126,26 +126,53 @@ def set_private_gradient(parameters, clipped_sum, ledger, noise_rng):
         p.grad = piece.view_as(p)
 
 
+def gradient_batches(model, train, selected, codec, device, width, rollout_rng, samples, rollout_prompts):
+    """Optionally generate more prompts at once than fit in the backward pass.
+
+    All draws come from one unchanged policy. The generation schedule depends
+    only on public batch sizes. Even zero-advantage groups are scored as usual.
+    """
+    for indices in selected.split(rollout_prompts or width):
+        ids, mask, answers, _ = train[indices]
+        batch = (ids.to(device), mask.to(device), answers.to(device))
+        if not rollout_prompts:
+            yield batch, None
+            continue
+        actions = decode(model, batch[0], batch[1], answers.shape[1], codec.eos, codec.pad,
+                         generator=rollout_rng, samples=samples)
+        for offset in range(0, len(indices), width):
+            block = tuple(x[offset:offset+width] for x in batch)
+            trajectories = tuple(x[offset*samples:(offset+width)*samples] for x in actions)
+            yield block, trajectories
+
+
 def private_step(model, space, train, optimizer, ledger, codec, objective, noise_rng, rollout_rng, *,
-                 microbatch=16, samples=4):
+                 microbatch=16, samples=4, rollout_prompts=0):
     if objective not in ("sft", "rloo") or noise_rng is None or noise_rng is rollout_rng:
         raise ValueError("Expected SFT or RLOO and independent randomness")
     if ledger.dataset_size != len(train) or ledger.batch_size > len(train) or microbatch < 1:
         raise ValueError("Sampler and ledger disagree")
+    if objective == "rloo" and (samples < 2 or rollout_rng is None):
+        raise ValueError("RLOO requires independent sampled trajectories")
+    if (not isinstance(rollout_prompts, int) or not 0 <= rollout_prompts <= ledger.batch_size
+            or (rollout_prompts and objective != "rloo")):
+        raise ValueError("Expected a feasible RLOO rollout batch")
     device = space.parameters[0].device
     selected = random.SystemRandom().sample(range(len(train)), ledger.batch_size)
     total = torch.zeros(sum(p.numel() for p in space.parameters), device=device)
     width = microbatch if objective == "sft" else max(1, microbatch // samples)
-    for indices in torch.tensor(selected).split(width):
+    for batch, actions in gradient_batches(model, train, torch.tensor(selected), codec, device, width,
+                                           rollout_rng, samples, rollout_prompts):
         model.zero_grad(set_to_none=True)
-        ids, mask, answers, _ = train[indices]
-        batch = (ids.to(device), mask.to(device), answers.to(device))
-        with PromptGradients(space.layers, len(indices)) as collector:
+        count = len(batch[0])
+        with PromptGradients(space.layers, count) as collector:
             if objective == "sft":
                 losses = supervised_losses(model, *batch, codec.pad)
+            elif actions is not None:
+                losses = trajectory_losses(model, *batch, actions, samples)
             else:
                 losses = policy_losses(model, *batch, codec.eos, codec.pad, rollout_rng, samples)
-            if losses.shape != (len(indices),):
+            if losses.shape != (count,):
                 raise ValueError("Each prompt must contribute exactly one loss")
             losses.sum().backward()
         total.add_(clip_and_sum(space.project(collector.records()), ledger.clip))

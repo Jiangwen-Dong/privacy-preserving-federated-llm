@@ -106,7 +106,8 @@ def train(args, trial, plan_digest, rank, nodes, visible):
         optimizer = torch.optim.AdamW(space.parameters, lr=trial["lr"], weight_decay=0.)
         for _ in range(trial["local_steps"]):
             private_step(model, space, training, optimizer, ledger, codec, objective, noise_rng, rollout_rng,
-                         samples=trial["rollouts"])
+                         samples=trial["rollouts"],
+                         rollout_prompts=trial.get("rollout_prompts", 0) if objective == "rloo" else 0)
         torch.cuda.synchronize()
         trained = perf_counter()
         sent = 0
