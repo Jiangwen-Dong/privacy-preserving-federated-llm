@@ -325,6 +325,13 @@ This sequential one-process experiment models a shared teacher and three clients
 
 The analysis checks saved inputs, weights, packets and public predictions, then compares paired releases and resamples validation rows within intent. Each release contributes one average over its three client models. The weakest site uses each model's own fixed reference label weights, with the minimum taken again in each resample. These are simulated site estimates on one shared holdout.
 
+To separate one extra epoch of public supervision from the effect of simulated typing errors, compare the unchanged public start with two continuations. One uses the original prompts and the other swaps adjacent interior letters. Both start with the same weights and use the identical training order. Run once per task and model size.
+
+```bash
+PYTHONPATH=.:tests python -m fedllm.idle_run check_public_continuation \
+  --root "$root" --task banking77 --size 1.5B --output "$root/public-continuation"
+```
+
 ### Rank comparison on CLINC150 validation
 
 Pass the same prepared study directory and the rank-8 confirmation output directory. The pilot matches local DP, ring DP and public clipping-only ring across three seeds on partition 42. It checks both one-time baselines and writes the per-seed differences and replication decision to `summary.json`.
