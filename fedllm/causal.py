@@ -90,11 +90,49 @@ def supervised_losses(model, prompt, mask, answers, pad):
     return -response_logprobs(model, prompt, mask, answers, active).sum(1) / active.sum(1)
 
 
+class IntentTrie:
+    """Optional inference constraint built once from the entire public vocabulary."""
+
+    def __init__(self, answers, eos, pad, device):
+        edges = [{}]
+        for row in answers.tolist():
+            index = 0
+            for token in row:
+                if token == pad:
+                    raise ValueError("Padding before EOS")
+                if token == eos:
+                    edges[index][token] = 0
+                    break
+                if token not in edges[index]:
+                    edges[index][token] = len(edges)
+                    edges.append({})
+                index = edges[index][token]
+            else:
+                raise ValueError("Missing EOS")
+        width = max(map(len, edges))
+        ids = torch.zeros(len(edges), width, dtype=torch.long)
+        child = torch.zeros_like(ids)
+        valid = torch.zeros_like(ids, dtype=torch.bool)
+        for index, options in enumerate(edges):
+            for j, (token, target) in enumerate(sorted(options.items())):
+                ids[index, j], child[index, j], valid[index, j] = token, target, True
+        self.ids, self.child, self.valid = ids.to(device), child.to(device), valid.to(device)
+
+    def greedy(self, logits, state):
+        ids = self.ids[state]
+        scores = logits.gather(1, ids).masked_fill(~self.valid[state], -torch.inf)
+        index = scores.argmax(1, keepdim=True)
+        return ids.gather(1, index).flatten(), self.child[state].gather(1, index).flatten()
+
+
 @torch.no_grad()
-def decode(model, prompt, mask, width, eos, pad, *, generator=None):
+def decode(model, prompt, mask, width, eos, pad, *, generator=None, trie=None):
     """Greedy or full-softmax sampled decoding. No shortlist or target-conditioned stopping."""
     cache = None
     ids = prompt
+    if generator is not None and trie is not None:
+        raise ValueError("The policy loss uses full-vocabulary sampling")
+    state = torch.zeros(len(prompt), device=prompt.device, dtype=torch.long)
     done = torch.zeros(len(prompt), device=prompt.device, dtype=torch.bool)
     tokens, active = [], []
     for _ in range(width):
@@ -103,7 +141,9 @@ def decode(model, prompt, mask, width, eos, pad, *, generator=None):
                             use_cache=True, past_key_values=cache, logits_to_keep=1)
         cache = outputs.past_key_values
         logits = outputs.logits[:, -1].float()
-        if generator is None:
+        if trie is not None:
+            choice, state = trie.greedy(logits, state)
+        elif generator is None:
             choice = logits.argmax(1)
         else:
             choice = torch.multinomial(logits.softmax(-1), 1, generator=generator).squeeze(1)
@@ -168,11 +208,16 @@ def routing_scores(labels, predictions, classes, counts=None):
 
 
 @torch.no_grad()
-def predict(model, codec, dataset, device, batch_size=32):
+def predict(model, codec, dataset, device, batch_size=32, *, constrained=False):
     answer_ids = codec.answers.to(device)
+    trie = IntentTrie(codec.answers, codec.eos, codec.pad, device) if constrained else None
     predictions = []
     for batch in torch.arange(len(dataset)).split(batch_size):
         ids, mask, _, _ = dataset[batch]
-        tokens, _ = decode(model, ids.to(device), mask.to(device), answer_ids.shape[1], codec.eos, codec.pad)
+        tokens, _ = decode(model, ids.to(device), mask.to(device), answer_ids.shape[1], codec.eos, codec.pad,
+                           trie=trie)
         predictions.append(intent_ids(tokens, answer_ids).cpu())
-    return torch.cat(predictions)
+    predicted = torch.cat(predictions)
+    if constrained and (predicted == len(answer_ids)).any():
+        raise ValueError("Decoder produced an invalid intent despite its prefix constraint")
+    return predicted

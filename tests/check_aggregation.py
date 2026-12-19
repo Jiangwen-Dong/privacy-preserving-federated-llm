@@ -1,4 +1,4 @@
-"""Run under torchrun to check both aggregators on identical known inputs."""
+"""Run under torchrun to check the aggregators on identical known inputs."""
 
 from datetime import timedelta
 
@@ -27,6 +27,14 @@ def main():
             else:
                 expected_payload = payload_size * (nodes - 1 if mode == "ring" or rank == 0 else 1)
             assert payload == expected_payload
+        for length in (1, 7, 8 * nodes, 196608, 401408):
+            values = torch.randn(nodes, length, generator=torch.Generator().manual_seed(length))
+            result, sent = aggregate_update(values[rank], "chunked-ring", rank, nodes, 20)
+            torch.testing.assert_close(result, values.mean(0), rtol=1e-6, atol=2e-7)
+            peers = [torch.empty_like(result) for _ in range(nodes)]
+            dist.all_gather(peers, result)
+            assert all(torch.equal(result, peer) for peer in peers)
+            assert sent == 8 * (nodes - 1) * ((length + nodes - 1) // nodes)
         print(f"Rank {rank}: aggregation checks passed", flush=True)
     finally:
         dist.destroy_process_group()

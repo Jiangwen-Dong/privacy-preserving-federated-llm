@@ -28,7 +28,7 @@ def check_devices(count):
     return visible
 
 
-def launch(count, command):
+def launch(count, command, *, log=None):
     locks = Path.home() / ".cache/fedllm-gpu-locks"
     locks.mkdir(exist_ok=True, parents=True, mode=0o700)
     while True:
@@ -44,9 +44,9 @@ def launch(count, command):
             fresh = idle_cards()
             if any(index == 3 or fresh.get(index) != uuid for index, uuid in devices):
                 continue
-            print(json.dumps({"event": "gpu_assignment", "devices": devices}), flush=True)
+            print(json.dumps({"event": "gpu_assignment", "devices": devices}), file=log, flush=True)
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(uuid for _, uuid in devices)}
-            return subprocess.run(command, env=env).returncode
+            return subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT if log else None).returncode
 
 
 def main():

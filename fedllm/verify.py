@@ -44,6 +44,9 @@ def verify_run(root):
         common["public_basis_sha256"] = config.get("public_basis_sha256")
         common["benchmark_sha256"] = config.get("benchmark_sha256")
         common["partition_audit_sha256"] = config.get("partition_audit_sha256")
+        for field in ("campaign_sha256", "training_fingerprint", "public_adapter_sha256",
+                      "rollouts", "space", "objective", "revision"):
+            common[field] = config.get(field)
         if shared_config is None:
             shared_config = common
         elif common != shared_config:
@@ -61,6 +64,14 @@ def verify_run(root):
         if not expected or observed != expected:
             raise ValueError(f"{path}: private step ledger is incomplete or inconsistent")
         ledger.steps = observed[-1][1]
+        if config["mode"] == "chunked-ring":
+            nodes = config["world_size"]
+            chunk_size = (config["trainable_parameters"] + nodes - 1) // nodes
+            expected_bytes = 8 * (nodes - 1) * chunk_size
+            if (nodes < 2 or not config.get("release_run_id") or chunk_size < 1
+                    or any(r["sent_payload_bytes"] != expected_bytes
+                           or r["received_payload_bytes"] != expected_bytes for r in report["rounds"])):
+                raise ValueError(f"{path}: inconsistent chunked-ring payload")
         if config["mode"] == "one-time":
             receipt = summary.get("release_receipt") or {}
             fingerprint = receipt.get("adapter_sha256", "")
