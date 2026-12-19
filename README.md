@@ -278,6 +278,13 @@ PYTHONPATH=.:tests python -m fedllm.idle_run check_service_replay \
 
 The separate `fedllm.routing_stress` and `fedllm.routing_repair` experiments use batched inference to assess transfer, corrupted requests and irrelevant traffic. The demonstration performs no financial operations.
 
+After verifying the single-request SFT handoff, compare the geometric cutoff with the response log probability and the gap between the two highest scoring surviving beams. The diagnostic keeps the suggested intent fixed, checks small-model decisions against the exported service, and counts banking support cases sent to review. Run with `--size 1.5B` for a separate comparison on its verified SFT checkpoint. The outputs are aggregate counts. The service keeps its original cutoff.
+
+```bash
+python -m fedllm.idle_run fedllm.routing_review --root "$root" --task banking77 \
+  --size 0.5B --clinc-source "$CLINC_SOURCE"
+```
+
 **Secure aggregation compatibility.** The [Flower SecAgg+](https://flower.ai/docs/framework/1.23/en/ref-api/flwr.server.workflow.SecAggPlusWorkflow.html) fixture tests a two-of-three threshold on generated vectors. After completing a one-time run and its postprocessing, the second check applies the same workflow to already released, journal-verified DP offsets and measures the effect of quantization on public predictions. Both checks simulate the participants in one process. The training ring still exchanges individually noised contributions.
 
 ```bash

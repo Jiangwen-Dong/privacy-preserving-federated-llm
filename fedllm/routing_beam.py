@@ -21,13 +21,14 @@ from .routing_verify import verify_evidence
 
 
 @torch.no_grad()
-def beam_decode(model, prompt, mask, answers, trie, eos, pad, *, beams=4):
+def beam_decode(model, prompt, mask, answers, trie, eos, pad, *, beams=4, runner_up=False):
     """Rank valid token paths by unnormalized sequence log probability including EOS.
 
     Scores use the full-vocabulary softmax. Restrict candidate tokens only after
     normalization. A completed answer stays in the beam with frozen score.
+    The optional runner-up is the next surviving candidate, not an exhaustive search.
     """
-    if not 1 <= beams <= len(answers):
+    if not 1 <= beams <= len(answers) or (runner_up and beams < 2):
         raise ValueError("Invalid beam width")
     batch, steps = len(prompt), answers.shape[1]
     device = prompt.device
@@ -74,6 +75,13 @@ def beam_decode(model, prompt, mask, answers, trie, eos, pad, *, beams=4):
     predicted = intent_ids(paths[best], answers)
     if (predicted == len(answers)).any() or not scores[best].isfinite().all():
         raise ValueError("Search failed to return a complete valid intent")
+    if runner_up:
+        second = intent_ids(paths[best + 1], answers)
+        alternate = scores[best + 1]
+        if (not alternate.isfinite().all() or (second == len(answers)).any()
+                or second.eq(predicted).any() or (alternate > scores[best]).any()):
+            raise ValueError("Expected two distinct finite ranked candidates")
+        return predicted, scores[best], second, alternate
     return predicted, scores[best]
 
 

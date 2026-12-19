@@ -217,6 +217,15 @@ class CausalTests(unittest.TestCase):
         ], dim=1)
         self.assertTrue(torch.equal(best, exact.argmax(1)))
         torch.testing.assert_close(score, exact.max(1).values)
+        first, before, second, after = beam_decode(model, self.ids, self.mask, answers, trie, 1, 0,
+                                                  beams=len(answers), runner_up=True)
+        self.assertTrue(torch.equal(best, first))
+        self.assertTrue(torch.equal(score, before))
+        self.assertFalse(second.eq(first).any())
+        torch.testing.assert_close(after, exact.topk(2, dim=1).values[:, 1])
+        torch.testing.assert_close(after, exact.gather(1, second[:, None])[:, 0])
+        with self.assertRaises(ValueError):
+            beam_decode(model, self.ids, self.mask, answers, trie, 1, 0, beams=1, runner_up=True)
 
     def test_distribution_controls(self):
         shards = [[{"text": f"{i}-{j}", "label": j % 7} for j in range(n)]
