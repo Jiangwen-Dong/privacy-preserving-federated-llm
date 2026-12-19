@@ -143,6 +143,13 @@ def find_trial(root, run_id):
     raise ValueError("Unplanned release")
 
 
+def check_plan_sources(plan, data, warm):
+    """Reject changed inputs, trial overrides and recalibrated budgets before a launch or audit."""
+    width = max(t.get("rollout_prompts", 0) for t in plan["trials"])
+    if plan != build_plan(data, warm, rollout_prompts=width):
+        raise ValueError("Input identity or calibrated schedule differs from the precommitted plan")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)

@@ -45,7 +45,8 @@ def verify_run(root):
         common["benchmark_sha256"] = config.get("benchmark_sha256")
         common["partition_audit_sha256"] = config.get("partition_audit_sha256")
         for field in ("campaign_sha256", "training_fingerprint", "public_adapter_sha256",
-                      "rollouts", "rollout_prompts", "space", "objective", "revision"):
+                      "rollouts", "rollout_prompts", "space", "objective", "revision",
+                      "trainable_parameters"):
             common[field] = config.get(field)
         if shared_config is None:
             shared_config = common

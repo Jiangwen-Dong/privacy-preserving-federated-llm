@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import math
 import os
 import subprocess
 import sys
@@ -12,7 +11,28 @@ from time import perf_counter
 from .data import manifest_digest
 from .idle_run import launch
 from .routing_data import write_json
-from .routing_plan import CAMPAIGN_CAP, composition, open_plan
+from .routing_plan import check_plan_sources, open_plan
+from .routing_verify import verify_evidence
+
+
+def check_existing(root, data, trial, digest):
+    """A receipt is a pointer to evidence. Reconcile it before skipping any completed work."""
+    report = json.loads((root / "verified.json").read_text())
+    status = json.loads((root / "training-exit.json").read_text())
+    if (report["status"] != "verified" or report["campaign_sha256"] != digest
+            or report["trial"] != trial or status["exit_code"] != 0):
+        raise ValueError(f"Inconsistent existing receipt for {trial['run_id']}")
+    audit = json.loads((data / trial["task"] / trial["kind"] / "audit.json").read_text())
+    if manifest_digest(audit) != trial["partition_audit_sha256"]:
+        raise ValueError("The partition audit changed after training")
+    proof, live = verify_evidence(root, trial, digest, audit)
+    if (json.loads(json.dumps(proof)) != {k: report[k] for k in proof}
+            or live["prediction_sha256"] != report["scores"]["raw"]["prediction_sha256"]):
+        raise ValueError("Existing receipt differs from the saved release")
+    for mode in ("raw", "constrained"):
+        predictions = json.loads((root / f"{mode}.json").read_text())
+        if manifest_digest(predictions) != report["scores"][mode]["prediction_sha256"]:
+            raise ValueError("Saved validation results differ from the receipt")
 
 
 def run_slot(args, trial, digest):
@@ -20,14 +40,14 @@ def run_slot(args, trial, digest):
     root = args.campaign / name
     verified = root / "verified.json"
     if verified.exists():
-        report = json.loads(verified.read_text())
-        if (report["status"] != "verified" or report["campaign_sha256"] != digest or report["trial"] != trial):
-            raise ValueError(f"Inconsistent existing receipt for {name}")
+        check_existing(root, args.data, trial, digest)
         return
     nodes = len(trial["sizes"])
     common = ["--campaign", str(args.campaign), "--data", str(args.data),
               "--warm", str(args.warm), "--run-id", name]
     if not root.exists():
+        if not os.environ.get("FEDLLM_REVISION"):
+            os.environ["FEDLLM_REVISION"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         root.mkdir()
         print(f"Training {name} with {nodes} sites", flush=True)
         command = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--max-restarts=0",
@@ -61,11 +81,7 @@ def main():
     parser.add_argument("--only", nargs="+", help="Run specific precommitted slots")
     args = parser.parse_args()
     plan = open_plan(args.campaign)
-    bound = composition(plan["trials"])
-    if not 0 < bound <= CAMPAIGN_CAP or not math.isclose(bound, plan["planned_epsilon"], rel_tol=1e-10):
-        raise ValueError("Recomputed campaign budget exceeds the approved plan")
-    if "FEDLLM_REVISION" not in os.environ:
-        os.environ["FEDLLM_REVISION"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    check_plan_sources(plan, args.data, args.warm)
     if args.only and not set(args.only) <= {t["run_id"] for t in plan["trials"]}:
         raise ValueError("Requested an unplanned slot")
     for trial in plan["trials"]:

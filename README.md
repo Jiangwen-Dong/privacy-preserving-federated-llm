@@ -252,7 +252,7 @@ python -m fedllm.routing_audit --root "$root" --output "$root/privacy.json"
 python -m fedllm.routing_analysis --root "$root" --output "$root/analysis" --with-beam --draws 4000
 ```
 
-Use an existing campaign directory to continue a run. Verified slots are skipped. Completed training can be replayed. Interrupted training retains its charges and blocks automatic resending. For a limited rehearsal add `--only banking77-sft-42 clinc150-sft-42` to the campaign command and `--partial` to both analysis commands. The complete plan remains precharged. To evaluate a different execution policy in a separately budgeted study, set `--rollout-prompts 32` **at planning time** for shared prompt prefill and larger generation batches. Gradient microbatches stay at four prompts. The original matrix uses the default execution policy.
+Use the same campaign directory to continue a run. The launcher rebuilds the plan and checks the saved evidence before skipping verified slots. Completed training can be replayed. Interrupted training retains its charges and blocks automatic resending. For a limited rehearsal add `--only banking77-sft-42 clinc150-sft-42` to the campaign command and `--partial` to both analysis commands. The complete plan remains precharged. To evaluate a different execution policy in a separately budgeted study, set `--rollout-prompts 32` **at planning time** for shared prompt prefill and larger generation batches. Gradient microbatches stay at four prompts. The original matrix uses the default execution policy.
 
 The plan caps the sum of worst-site Rényi costs across its slots at an ε of 2 after conversion at δ = 10⁻⁵. Prior runs on overlapping records count separately toward any project-wide total. This simulation treats partition decisions, counts, calibration, validation and audit commitments as fixed public inputs. Clipping bounds a record's contribution. It provides no aggregate-only visibility or customer-level guarantee. The GPU random number generator and finite-precision implementation need review before confidential use.
 
@@ -277,6 +277,14 @@ PYTHONPATH=.:tests python -m fedllm.idle_run check_service_replay \
 ```
 
 The separate `fedllm.routing_stress` and `fedllm.routing_repair` experiments use batched inference to assess transfer, corrupted requests and irrelevant traffic. The demonstration performs no financial operations.
+
+**Secure aggregation compatibility.** The [Flower SecAgg+](https://flower.ai/docs/framework/1.23/en/ref-api/flwr.server.workflow.SecAggPlusWorkflow.html) fixture tests a two-of-three threshold on generated vectors. After completing a one-time run and its postprocessing, the second check applies the same workflow to already released, journal-verified DP offsets and measures the effect of quantization on public predictions. Both checks simulate the participants in one process. The training ring still exchanges individually noised contributions.
+
+```bash
+PYTHONPATH=. python tests/check_secagg.py
+PYTHONPATH=.:tests python -m fedllm.idle_run check_secagg_routing \
+  --root "$root" --run-id banking77-once-42
+```
 
 ### Rank comparison on CLINC150 validation
 

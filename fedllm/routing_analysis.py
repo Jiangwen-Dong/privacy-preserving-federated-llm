@@ -14,7 +14,7 @@ from .data import manifest_digest, read_benchmark, read_records
 from .partition_audit import audit_partition
 from .routing_data import KINDS, TASKS, pool_digest, write_json
 from .routing_eval import score_predictions
-from .routing_plan import REFERENCE_AUDITS, build_plan, composition, open_plan, schedule, settings
+from .routing_plan import REFERENCE_AUDITS, check_plan_sources, composition, open_plan, schedule, settings
 from .routing_robustness import support_subset
 from .routing_verify import verify_evidence
 
@@ -274,9 +274,7 @@ def main():
     parser.add_argument("--with-beam", action="store_true", help="Verify the inference-only width-four comparison")
     args = parser.parse_args()
     plan = open_plan(args.root / "campaign")
-    width = max(t.get("rollout_prompts", 0) for t in plan["trials"])
-    if plan != build_plan(args.root / "data", args.root / "warm", rollout_prompts=width):
-        raise ValueError("Input identity or calibrated schedule differs from the precommitted plan")
+    check_plan_sources(plan, args.root / "data", args.root / "warm")
     bound = composition(plan["trials"])
     if (not math.isclose(bound, plan["planned_epsilon"], rel_tol=1e-10)
             or [(t["task"], t["arm"], t["seed"]) for t in plan["trials"]] != list(schedule())):

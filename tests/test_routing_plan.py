@@ -11,7 +11,8 @@ from fedllm.release_journal import ACCOUNTANT_VERSION
 from fedllm.routing_campaign import run_slot
 from fedllm.routing_audit import curve, envelope
 from fedllm.routing_data import write_json
-from fedllm.routing_plan import DELTA, check_rollout_batches, composition, open_plan, schedule, settings
+from fedllm.routing_plan import (DELTA, check_plan_sources, check_rollout_batches, composition, open_plan,
+                                 schedule, settings)
 from fedllm.routing_train import objective_at
 
 
@@ -70,4 +71,43 @@ class RoutingPlanTests(unittest.TestCase):
             (root / "abc").mkdir()
             with patch("fedllm.routing_campaign.launch") as launch, self.assertRaises(RuntimeError):
                 run_slot(args, trial, manifest_digest(plan))
+            launch.assert_not_called()
+
+    def test_rebuild_rejects_a_changed_arm_even_if_outer_checksum_was_replaced(self):
+        plan = {"trials": [dict(settings("rloo"), rollout_prompts=32)]}
+        with patch("fedllm.routing_plan.build_plan", return_value=plan) as build:
+            check_plan_sources(plan, "data", "warm")
+            build.assert_called_once_with("data", "warm", rollout_prompts=32)
+            altered = json.loads(json.dumps(plan))
+            altered["trials"][0]["lr"] = 1.
+            with self.assertRaisesRegex(ValueError, "schedule"):
+                check_plan_sources(altered, "data", "warm")
+
+    def test_reentry_checks_evidence_and_predictions_without_a_send(self):
+        with tempfile.TemporaryDirectory() as folder, patch("fedllm.routing_campaign.launch") as launch:
+            root = Path(folder)
+            slot = root / "abc"
+            slot.mkdir()
+            (root / "banking77" / "reference").mkdir(parents=True)
+            write_json(root / "banking77/reference/audit.json", {})
+            trial = dict(settings("sft"), task="banking77", run_id="abc", partition_audit_sha256=manifest_digest({}))
+            args = SimpleNamespace(campaign=root, data=root, warm=root)
+            predictions = {"prediction_sha256": manifest_digest([4])}
+            report = {"trial": trial, "campaign_sha256": "test", "status": "verified", "adapter_sha256": "a",
+                      "scores": {"raw": predictions, "constrained": predictions}}
+            write_json(slot / "verified.json", report)
+            write_json(slot / "training-exit.json", {"exit_code": 1})
+            with self.assertRaisesRegex(ValueError, "existing receipt"):
+                run_slot(args, trial, "test")
+            write_json(slot / "training-exit.json", {"exit_code": 0})
+            for mode in ("raw", "constrained"):
+                write_json(slot / f"{mode}.json", [4])
+            with patch("fedllm.routing_campaign.verify_evidence", return_value=({"adapter_sha256": "a"}, predictions)):
+                run_slot(args, trial, "test")
+                write_json(slot / "constrained.json", [3])
+                with self.assertRaisesRegex(ValueError, "validation"):
+                    run_slot(args, trial, "test")
+            with patch("fedllm.routing_campaign.verify_evidence", return_value=({"adapter_sha256": "b"}, predictions)):
+                with self.assertRaisesRegex(ValueError, "saved release"):
+                    run_slot(args, trial, "test")
             launch.assert_not_called()
