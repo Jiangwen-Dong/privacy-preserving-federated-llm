@@ -317,9 +317,13 @@ for task in banking77 clinc150; do
       --task "$task" --repeat "$rep" --output "$root/teaching-results"
   done
 done
+python -m fedllm.distill_analysis --root "$root" --results "$root/teaching-results" \
+  --draws 4000 --output "$root/teaching-summary.json"
 ```
 
 This sequential one-process experiment models a shared teacher and three clients. It requires the plan, existing one-time states and receipts, their local replay summaries, public initialization, the reference audit and public calibration and validation files. Site training shards and test files can be absent. Its packet checks require a trusted reference. The receiver can see each sender's predictions. Keep messages, models and internal measurements on the research server. Use a fresh output directory for each full experiment.
+
+The analysis checks saved inputs, weights, packets and public predictions, then compares paired releases and resamples validation rows within intent. Each release contributes one average over its three client models. The weakest site uses each model's own fixed reference label weights, with the minimum taken again in each resample. These are simulated site estimates on one shared holdout.
 
 ### Rank comparison on CLINC150 validation
 
