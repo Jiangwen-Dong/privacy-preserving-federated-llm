@@ -294,6 +294,13 @@ PYTHONPATH=.:tests python -m fedllm.idle_run check_inference_stability \
   --output "$root/stability/banking77-once-42"
 ```
 
+**Data-free control.** The diagnostic below sets each data gradient to zero and simulates local AdamW updates and equal averaging with the plan's Gaussian noise. It reads public initialization and validation inputs, with no training records. Each block evaluates four independent simulated averages in BF16 and FP32. Blocks 0 through 3 cover 16 replicates per task and update space. The deterministic public seeds apply only to this data-free control.
+
+```bash
+PYTHONPATH=.:tests python -m fedllm.idle_run check_noise_control \
+  --root "$root" --task banking77 --space full --block 0
+```
+
 ### Rank comparison on CLINC150 validation
 
 Pass the same prepared study directory and the rank-8 confirmation output directory. The pilot matches local DP, ring DP and public clipping-only ring across three seeds on partition 42. It checks both one-time baselines and writes the per-seed differences and replication decision to `summary.json`.
