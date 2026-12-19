@@ -286,6 +286,14 @@ PYTHONPATH=.:tests python -m fedllm.idle_run check_secagg_routing \
   --root "$root" --run-id banking77-once-42
 ```
 
+**Numerical sensitivity.** For a verified 0.5B reference adapter, reproduce the entire raw prediction vector, then disable autocasting and promote the same rounded backbone to FP32 for inference. For one-time models also compare the stored average with a double-precision sum rounded once to FP32 and a single 20-bit Flower replay. Both inference paths receive identical adapter tensors. Use a new output location. The check uses only saved models and public validation.
+
+```bash
+PYTHONPATH=.:tests python -m fedllm.idle_run check_inference_stability \
+  --root "$root" --task banking77 --run-id banking77-once-42 \
+  --output "$root/stability/banking77-once-42"
+```
+
 ### Rank comparison on CLINC150 validation
 
 Pass the same prepared study directory and the rank-8 confirmation output directory. The pilot matches local DP, ring DP and public clipping-only ring across three seeds on partition 42. It checks both one-time baselines and writes the per-seed differences and replication decision to `summary.json`.
