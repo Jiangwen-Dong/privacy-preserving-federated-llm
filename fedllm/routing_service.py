@@ -4,11 +4,12 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
 import torch
-from safetensors.torch import load
+from safetensors.torch import load, save
 
 from .causal import IntentTrie, RoutingCodec, build_generator
 from .data import MODEL_REVISIONS, manifest_digest, read_records
@@ -19,11 +20,21 @@ from .public_sft import install_generator
 from .routing_beam import beam_decode
 from .routing_data import TASKS, write_json
 from .routing_eval import Evaluation
-from .routing_plan import REFERENCE_AUDITS, find_trial, open_plan
+from .routing_plan import REFERENCE_AUDITS, composition, find_trial, open_plan, schedule, settings
 from .routing_robustness import threshold_split
 from .routing_verify import verify_evidence
 
 BEAMS = 4
+SCHEMA = 2
+MANIFEST_FIELDS = frozenset({
+    "schema", "purpose", "model", "model_revision", "labels", "codec_sha256", "task",
+    "decoder", "threshold", "run_id", "checkpoint_sha256", "adapter_sha256", "revision", "record_dp",
+})
+# Public intent lists, independent of any site record or partition.
+LABELS_SHA256 = {
+    "banking77": "968318db56ec61eeec842a13dc6def991d9a820088553beb6440d544bdf69307",
+    "clinc150": "99c5f251ce0a66c6ff21535e030ee5551bc801526330e7781c21377c7c611d44",
+}
 
 
 @torch.no_grad()
@@ -41,20 +52,45 @@ def decide(model, codec, dataset, device):
     return torch.cat(predictions), torch.cat(confidence)
 
 
-def select_cutoff(confidence, calibration):
+def select_cutoff(confidence, calibration, coverage=.8):
+    if (confidence.ndim != 1 or calibration.shape != confidence.shape or calibration.dtype != torch.bool
+            or not 0 < coverage <= 1):
+        raise ValueError("Invalid calibration mask or requested coverage")
     values = confidence[calibration]
     if (not len(values) or calibration.all() or not values.isfinite().all()
             or (values <= 0).any() or (values > 1).any()):
         raise ValueError("Invalid public threshold calibration")
-    return float(values.topk(math.ceil(.8 * len(values))).values[-1])
+    return float(values.topk(math.ceil(coverage * len(values))).values[-1])
+
+
+def validate_manifest(spec):
+    """Keep internal campaign and shard commitments out of the serving boundary."""
+    if not isinstance(spec, dict) or spec.keys() != MANIFEST_FIELDS or spec["schema"] != SCHEMA:
+        raise ValueError("Unexpected routing manifest fields or version")
+    budget = spec["record_dp"]
+    known = {f"{task}-{arm}-{seed}": (task, settings(arm)["model"]) for task, arm, seed in schedule()
+             if settings(arm)["kind"] == "reference"}
+    if (spec["purpose"] != "public routing demonstration" or spec["task"] not in TASKS
+            or spec["model"] not in MODEL_REVISIONS or MODEL_REVISIONS[spec["model"]] != spec["model_revision"]
+            or known.get(spec["run_id"]) != (spec["task"], spec["model"])
+            or manifest_digest(spec["labels"]) != LABELS_SHA256[spec["task"]]
+            or not re.fullmatch("[0-9a-f]{7,40}", spec["revision"])
+            or any(not re.fullmatch("[0-9a-f]{64}", spec[key])
+                   for key in ("checkpoint_sha256", "adapter_sha256", "codec_sha256"))
+            or spec["decoder"] != "beam4-geometric-mean" or not 0 < spec["threshold"] <= 1
+            or budget.keys() != {"run_epsilon", "whole_plan_epsilon", "delta"}
+            or not 0 < budget["run_epsilon"] <= budget["whole_plan_epsilon"] <= 2
+            or budget["delta"] != 1e-5):
+        raise ValueError("Unsupported or unbudgeted model handoff")
 
 
 def export(args):
     root = args.root
     plan = open_plan(root / "campaign")
     trial, identity = find_trial(root / "campaign", args.run_id)
-    if trial["kind"] != "reference":
-        raise ValueError("Select a reference-partition model")
+    if (trial["kind"] != "reference" or any(trial[k] != v for k, v in settings(trial["arm"]).items())
+            or not math.isclose(composition(plan["trials"]), plan["planned_epsilon"], rel_tol=1e-10)):
+        raise ValueError("Select a budgeted reference-partition model")
     task = trial["task"]
     source = root / "data" / task / "reference"
     folder = root / "campaign" / args.run_id
@@ -70,7 +106,8 @@ def export(args):
     payload = (folder / "node-0/adapter/adapter_model.safetensors").read_bytes()
     if hashlib.sha256(payload).hexdigest() != proof["checkpoint_sha256"][0]:
         raise ValueError("Checkpoint identity changed")
-    evaluator.install(load(payload))
+    weights = load(payload)
+    evaluator.install(weights)
     predicted, scores = decide(evaluator.model, evaluator.codec, evaluator.validation, evaluator.device)
     beam = root / "beam" / f"{trial['warm']}-{args.run_id}-k{BEAMS}"
     prior = json.loads((beam / "verified.json").read_text())
@@ -97,17 +134,21 @@ def export(args):
         unseen = evaluator.codec.encode([{"text": text, "label": 0} for text, _ in examples])
         _, unseen_scores = decide(evaluator.model, evaluator.codec, unseen, evaluator.device)
         evidence.update(out_of_scope=len(examples), false_accepted=int((unseen_scores >= threshold).sum()))
-    manifest = {"schema": 1, "purpose": "public routing demonstration", "model": trial["model"],
+    # Serialize only the validated tensors. Do not carry source checkpoint metadata into the bundle.
+    exported = save(weights)
+    manifest = {"schema": SCHEMA, "purpose": "public routing demonstration", "model": trial["model"],
                 "model_revision": trial["model_revision"], "labels": evaluator.benchmark["label_names"],
                 "codec_sha256": manifest_digest(evaluator.codec.spec), "task": task,
                 "decoder": "beam4-geometric-mean", "threshold": threshold, "run_id": args.run_id,
-                "checkpoint_sha256": proof["checkpoint_sha256"][0], "adapter_sha256": proof["adapter_sha256"],
-                "campaign_sha256": identity, "revision": proof["revision"],
+                "checkpoint_sha256": hashlib.sha256(exported).hexdigest(), "adapter_sha256": proof["adapter_sha256"],
+                "revision": proof["revision"],
                 "record_dp": {"delta": plan["delta"], "run_epsilon": proof["privacy"]["epsilon"],
                               "whole_plan_epsilon": plan["planned_epsilon"]}}
+    validate_manifest(manifest)
+    evidence.update(campaign_sha256=identity, source_checkpoint_sha256=proof["checkpoint_sha256"][0])
     bundle = args.output / "bundle"
     bundle.mkdir(exist_ok=False, parents=True)
-    (bundle / "adapter.safetensors").write_bytes(payload)
+    (bundle / "adapter.safetensors").write_bytes(exported)
     write_json(bundle / "manifest.json", manifest)
     evidence["manifest_sha256"] = hashlib.sha256((bundle / "manifest.json").read_bytes()).hexdigest()
     write_json(args.output / "evidence.json", evidence)
@@ -115,16 +156,14 @@ def export(args):
 
 
 def read_bundle(bundle, expected):
+    if ({p.name for p in bundle.iterdir()} != {"manifest.json", "adapter.safetensors"}
+            or any(p.is_symlink() or not p.is_file() for p in bundle.iterdir())):
+        raise ValueError("Expected exactly two regular files in the routing bundle")
     raw = (bundle / "manifest.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("Bundle manifest differs from the expected handoff")
     spec = json.loads(raw)
-    if (spec["schema"] != 1 or spec["task"] not in TASKS or spec["model"] not in MODEL_REVISIONS
-            or MODEL_REVISIONS[spec["model"]] != spec["model_revision"]
-            or spec["decoder"] != "beam4-geometric-mean" or not 0 < spec["threshold"] <= 1
-            or not 0 < spec["record_dp"]["run_epsilon"] <= spec["record_dp"]["whole_plan_epsilon"] <= 2
-            or spec["record_dp"]["delta"] != 1e-5):
-        raise ValueError("Unsupported or unbudgeted model handoff")
+    validate_manifest(spec)
     payload = (bundle / "adapter.safetensors").read_bytes()
     if hashlib.sha256(payload).hexdigest() != spec["checkpoint_sha256"]:
         raise ValueError("Bundle checkpoint checksum mismatch")
@@ -135,17 +174,23 @@ def read_bundle(bundle, expected):
 
 
 def parse_request(line, reserved):
-    request = json.loads(line)
-    if not isinstance(request, dict) or set(request) != {"text"} or not isinstance(request["text"], str):
+    # Preserve duplicate keys so ambiguous requests fail closed.
+    request = json.loads(line, object_pairs_hook=lambda pairs: tuple(pairs))
+    if not isinstance(request, tuple) or len(request) != 1:
+        raise ValueError("Expected one request field")
+    key, content = request[0]
+    if key != "text" or not isinstance(content, str):
         raise ValueError("Expected a single text field")
-    text = request["text"].strip()
-    if not text or len(text) > 2048 or any(token in text for token in reserved):
+    text = content.strip()
+    if (not text or len(text) > 2048 or any(token in text for token in reserved)
+            or any(0xD800 <= ord(c) <= 0xDFFF or c == "\x00" for c in text)):
         raise ValueError("Invalid input")
     return text
 
 
 def respond(index, score, spec):
-    if not math.isfinite(score) or not spec["threshold"] <= score <= 1:
+    if (not 0 <= index < len(spec["labels"]) or not math.isfinite(score)
+            or not spec["threshold"] <= score <= 1):
         return {"action": "review", "intent": None}
     return {"action": "route", "intent": spec["labels"][index]}
 
