@@ -25,10 +25,11 @@ from .routing_robustness import threshold_split
 from .routing_verify import verify_evidence
 
 BEAMS = 4
-SCHEMA = 2
+SCHEMA = 3
 MANIFEST_FIELDS = frozenset({
     "schema", "purpose", "model", "model_revision", "labels", "codec_sha256", "task",
     "decoder", "threshold", "run_id", "checkpoint_sha256", "adapter_sha256", "revision", "record_dp",
+    "request_batch",
 })
 # Public intent lists, independent of any site record or partition.
 LABELS_SHA256 = {
@@ -74,6 +75,7 @@ def validate_manifest(spec):
             or spec["model"] not in MODEL_REVISIONS or MODEL_REVISIONS[spec["model"]] != spec["model_revision"]
             or known.get(spec["run_id"]) != (spec["task"], spec["model"])
             or manifest_digest(spec["labels"]) != LABELS_SHA256[spec["task"]]
+            or type(spec["request_batch"]) is not int or spec["request_batch"] != 1
             or not re.fullmatch("[0-9a-f]{7,40}", spec["revision"])
             or any(not re.fullmatch("[0-9a-f]{64}", spec[key])
                    for key in ("checkpoint_sha256", "adapter_sha256", "codec_sha256"))
@@ -82,6 +84,30 @@ def validate_manifest(spec):
             or not 0 < budget["run_epsilon"] <= budget["whole_plan_epsilon"] <= 2
             or budget["delta"] != 1e-5):
         raise ValueError("Unsupported or unbudgeted model handoff")
+
+
+def request_input(codec, line):
+    text = parse_request(line, codec.tokenizer.all_special_tokens)
+    return codec.encode([{"text": text, "label": 0}])
+
+
+def service_scores(evaluator, texts):
+    """Use the exact request path. Batched BF16 kernels can change close routing decisions."""
+    predictions, scores = [], []
+    for text in texts:
+        data = request_input(evaluator.codec, json.dumps({"text": text}))
+        index, confidence = decide(evaluator.model, evaluator.codec, data, evaluator.device)
+        predictions.append(index)
+        scores.append(confidence)
+    values = torch.cat(scores)
+    if not values.isfinite().all() or (values <= 0).any() or (values > 1).any():
+        raise ValueError("Invalid serving confidence")
+    return torch.cat(predictions), values
+
+
+def decisions(predicted, scores, labels, threshold):
+    rule = {"labels": labels, "threshold": threshold}
+    return [respond(int(index), float(score), rule) for index, score in zip(predicted, scores, strict=True)]
 
 
 def export(args):
@@ -108,20 +134,29 @@ def export(args):
         raise ValueError("Checkpoint identity changed")
     weights = load(payload)
     evaluator.install(weights)
-    predicted, scores = decide(evaluator.model, evaluator.codec, evaluator.validation, evaluator.device)
+    batched, batched_scores = decide(evaluator.model, evaluator.codec, evaluator.validation, evaluator.device)
     beam = root / "beam" / f"{trial['warm']}-{args.run_id}-k{BEAMS}"
     prior = json.loads((beam / "verified.json").read_text())
     if (prior["adapter_sha256"] != proof["adapter_sha256"]
-            or prior["validation"]["prediction_sha256"] != manifest_digest(predicted.tolist())):
+            or prior["validation"]["prediction_sha256"] != manifest_digest(batched.tolist())):
         raise ValueError("Beam replay must reproduce its original prediction vector")
     rows = read_records(source / "public/validation.jsonl", audit["public_sha256"]["validation"])
     calibration = threshold_split(rows, per_label=20 if task == "clinc150" else 10)
+    labels = evaluator.benchmark["label_names"]
+    predicted, scores = service_scores(evaluator, [r["text"] for r in rows])
     threshold = select_cutoff(scores, calibration)
+    prior_cutoff = select_cutoff(batched_scores, calibration)
+    before = decisions(batched, batched_scores, labels, prior_cutoff)
+    after = decisions(predicted, scores, labels, threshold)
     selected = (scores >= threshold) & ~calibration
     correct = predicted.eq(evaluator.validation.tensors[-1])
     evidence = {"calibration": int(calibration.sum()), "in_scope": int((~calibration).sum()),
                 "accepted": int(selected.sum()), "accepted_correct": int((correct & selected).sum()),
-                "forced_correct": int((correct & ~calibration).sum()), "threshold": threshold}
+                "forced_correct": int((correct & ~calibration).sum()), "threshold": threshold, "request_batch": 1,
+                "validation_decisions_sha256": manifest_digest(after),
+                "batched_reference": {"threshold": prior_cutoff, "requests": len(rows),
+                                      "prediction_differences": int((batched != predicted).sum()),
+                                      "decision_differences": sum(a != b for a, b in zip(before, after, strict=True))}}
     if task == "clinc150":
         if args.clinc_source is None:
             raise ValueError("Requires the publisher's CLINC validation source")
@@ -131,13 +166,13 @@ def export(args):
         examples = json.loads(raw)["oos_val"]
         if len(examples) != 100 or any(label != "oos" for _, label in examples):
             raise ValueError("Unexpected out-of-scope cohort")
-        unseen = evaluator.codec.encode([{"text": text, "label": 0} for text, _ in examples])
-        _, unseen_scores = decide(evaluator.model, evaluator.codec, unseen, evaluator.device)
-        evidence.update(out_of_scope=len(examples), false_accepted=int((unseen_scores >= threshold).sum()))
+        unseen, unseen_scores = service_scores(evaluator, [text for text, _ in examples])
+        evidence.update(out_of_scope=len(examples), false_accepted=int((unseen_scores >= threshold).sum()),
+                        oos_decisions_sha256=manifest_digest(decisions(unseen, unseen_scores, labels, threshold)))
     # Serialize only the validated tensors. Do not carry source checkpoint metadata into the bundle.
     exported = save(weights)
     manifest = {"schema": SCHEMA, "purpose": "public routing demonstration", "model": trial["model"],
-                "model_revision": trial["model_revision"], "labels": evaluator.benchmark["label_names"],
+                "model_revision": trial["model_revision"], "labels": labels, "request_batch": 1,
                 "codec_sha256": manifest_digest(evaluator.codec.spec), "task": task,
                 "decoder": "beam4-geometric-mean", "threshold": threshold, "run_id": args.run_id,
                 "checkpoint_sha256": hashlib.sha256(exported).hexdigest(), "adapter_sha256": proof["adapter_sha256"],
@@ -206,8 +241,7 @@ def predict(args):
     install_generator(model, weights)
     for line in sys.stdin:
         try:
-            text = parse_request(line, codec.tokenizer.all_special_tokens)
-            encoded = codec.encode([{"text": text, "label": 0}])
+            encoded = request_input(codec, line)
         except (TypeError, ValueError):
             decision = {"action": "review", "intent": None}
         else:

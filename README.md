@@ -269,7 +269,14 @@ printf '%s\n' '{"text":"How can I change my PIN?"}' '{"text":""}' | \
     --bundle "$out/bundle" --manifest-sha256 "$digest"
 ```
 
-The process returns a canonical intent or a review request. Its confidence heuristic uses a clean half of validation for the cutoff and the remaining half for a coverage check. Evaluate typo, cross-corpus and irrelevant-request sensitivity with `fedllm.routing_stress` on the same model. The separate `fedllm.routing_repair` ablation operates on public fixtures only. The demonstration performs no financial operations.
+The process returns a canonical intent or a review request. Version 3 of the bundle uses the single-request serving path to estimate the cutoff from half of validation and check coverage on the other half. Calibration can take several minutes. Batched BF16 predictions can differ on close calls. Recheck the exported bundle on the serving hardware using the full public request stream.
+
+```bash
+PYTHONPATH=.:tests python -m fedllm.idle_run check_service_replay \
+  --root "$root" --export "$out" --clinc-source "$CLINC_SOURCE"
+```
+
+The separate `fedllm.routing_stress` and `fedllm.routing_repair` experiments use batched inference to assess transfer, corrupted requests and irrelevant traffic. The demonstration performs no financial operations.
 
 ### Rank comparison on CLINC150 validation
 
