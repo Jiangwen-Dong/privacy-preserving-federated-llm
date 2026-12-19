@@ -16,10 +16,18 @@ from flwr.server.workflow.secure_aggregation.secaggplus_workflow import (
 )
 
 
-def exercise(dimension, *, drop_count=0):
-    # This fixture supplies the network and deterministic public inputs. Flower runs all four protocol stages.
+def simulate(values, *, dropped=(), clipping_range=1., bits=20):
+    """Single-process interoperability fixture. Flower implements all protocol stages."""
+    dropped = set(dropped)
+    if (set(values) != {1, 2, 3} or not dropped <= set(values) or len(dropped) > 2
+            or bits not in (16, 20) or not 0 < clipping_range <= 1):
+        raise ValueError("Expected three site vectors with at most two simulated dropouts")
+    dimension = len(values[1])
+    if (not dimension or any(v.shape != (dimension,) or v.dtype != np.float32
+                             or not np.isfinite(v).all() or np.max(np.abs(v)) > clipping_range
+                             for v in values.values())):
+        raise ValueError("All site vectors must be finite aligned FP32 offsets inside the fixed range")
     clients = {i: Context(1, i, {}, RecordDict(), {}) for i in (1, 2, 3)}
-    values = {i: np.random.default_rng(i).uniform(-0.25, 0.25, dimension).astype(np.float32) for i in clients}
     manager = SimpleClientManager()
     for i in clients:
         manager.register(SimpleNamespace(cid=str(i), node_id=i))
@@ -29,6 +37,7 @@ def exercise(dimension, *, drop_count=0):
     context.state[MAIN_PARAMS_RECORD] = compat.parameters_to_arrayrecord(zero, True)
     context.state[MAIN_CONFIGS_RECORD] = ConfigRecord({WorkflowKey.CURRENT_ROUND: 1})
     stages = []
+    masked = []
 
     def fit(msg, client):
         reply = FitRes(Status(Code.OK, ""), ndarrays_to_parameters([values[client.node_id]]), 1, {})
@@ -40,28 +49,44 @@ def exercise(dimension, *, drop_count=0):
             msg = deepcopy(original)
             node = msg.metadata.dst_node_id
             stage = msg.content.config_records[RECORD_KEY_CONFIGS][Key.STAGE]
-            if node > 3 - drop_count and stage == Stage.COLLECT_MASKED_VECTORS:
+            if node in dropped and stage == Stage.COLLECT_MASKED_VECTORS:
                 continue
             reply = secaggplus_mod(msg, clients[node], fit)
             if stage == Stage.COLLECT_MASKED_VECTORS:
-                assert all(len(record) == 0 for record in reply.content.array_records.values())
-                assert Key.MASKED_PARAMETERS in reply.content.config_records[RECORD_KEY_CONFIGS]
+                if (any(len(record) for record in reply.content.array_records.values())
+                        or Key.MASKED_PARAMETERS not in reply.content.config_records[RECORD_KEY_CONFIGS]):
+                    raise ValueError("Expected only masked parameter payloads in the collection stage")
+                masked.append(node)
             replies.append(reply)
         stages.append(stage)
         return replies
 
     workflow = SecAggPlusWorkflow(num_shares=3, reconstruction_threshold=2, max_weight=1.0,
-                                 clipping_range=1.0, quantization_range=2**20)
+                                 clipping_range=clipping_range, quantization_range=2**bits)
     workflow(SimpleNamespace(send_and_receive=deliver), context)
     params = compat.arrayrecord_to_parameters(context.state.array_records[MAIN_PARAMS_RECORD], keep_input=True)
     observed, = parameters_to_ndarrays(params)
-    if drop_count == 2:
-        assert Stage.UNMASK not in stages and (observed == 0).all()
-        return
-    assert stages == [Stage.SETUP, Stage.SHARE_KEYS, Stage.COLLECT_MASKED_VECTORS, Stage.UNMASK]
-    error = float(np.max(np.abs(observed - np.mean([values[i] for i in range(1, 4 - drop_count)], axis=0))))
-    assert error <= 2 / 2**20 + 1e-7, error
-    print(f"{3 - drop_count}-contributor secure mean, {dimension} entries, maximum absolute error {error:.3g}")
+    if sorted(masked) != sorted(set(values) - dropped):
+        raise ValueError("Unexpected participant set")
+    expected = [Stage.SETUP, Stage.SHARE_KEYS, Stage.COLLECT_MASKED_VECTORS]
+    if len(dropped) == 2:
+        if stages != expected or not (observed == 0).all():
+            raise ValueError("Expected no completed aggregation below the threshold")
+        return None, {"contributors": 1, "status": "withheld"}
+    if stages != [*expected, Stage.UNMASK] or observed.shape != (dimension,) or not np.isfinite(observed).all():
+        raise ValueError("Incomplete secure aggregation")
+    error = float(np.max(np.abs(observed - np.mean([values[i] for i in sorted(masked)], axis=0))))
+    if error > 2 * clipping_range / 2**bits + 1e-7:
+        raise ValueError(f"Secure mean exceeded the quantization tolerance ({error})")
+    return observed.astype(np.float32), {"contributors": len(masked), "status": "mean", "max_abs_error": error}
+
+
+def exercise(dimension, *, drop_count=0):
+    values = {i: np.random.default_rng(i).uniform(-0.25, 0.25, dimension).astype(np.float32) for i in (1, 2, 3)}
+    result, report = simulate(values, dropped=range(4 - drop_count, 4))
+    if result is not None:
+        print(f"{3 - drop_count}-contributor secure mean, {dimension} entries, "
+              f"maximum absolute error {report['max_abs_error']:.3g}")
 
 
 if __name__ == "__main__":
